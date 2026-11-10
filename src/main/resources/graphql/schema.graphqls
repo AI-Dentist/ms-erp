@@ -4,6 +4,9 @@ scalar Date
 scalar DateTime
 
 type Query {
+    miPerfilPaciente: Paciente!
+    misCuotas: [CuotaPago!]!
+    misPagos: [Recibo!]!
     estadoOperacionOffline(sessionId: UUID!, operationId: UUID!): OfflineOperationReceipt!
     obtenerConfiguracionEmpresa: EmpresaConfig!
     listarUsuarios: [Usuario!]!

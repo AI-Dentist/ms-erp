@@ -344,6 +344,9 @@ type Query {
   obtenerKpisFinancieros(fechaFin: DateTime!, fechaInicio: DateTime!): KpisFinancieros!
   " Canonical identity from the verified JWT subject, never a caller-supplied identifier."
   obtenerMiOdontologoId: UUID!
+  miPerfilPaciente: Paciente!
+  misCuotas: [CuotaPago!]!
+  misPagos: [Recibo!]!
   " ADMIN/CAJERO: exact verified JWT subject -> active ERP user, without a doctor dependency."
   obtenerMiUsuarioId: UUID!
   obtenerOrdenCobroDetalle(id: UUID!): OrdenCobro
