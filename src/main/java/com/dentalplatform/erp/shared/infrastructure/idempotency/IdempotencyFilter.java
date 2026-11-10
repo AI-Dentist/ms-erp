@@ -37,6 +37,8 @@ public class IdempotencyFilter extends OncePerRequestFilter {
 
     public static final String HEADER = "Idempotency-Key";
     public static final String REPLAYED_HEADER = "Idempotency-Replayed";
+    /** Server-produced marker for one-time responses, independent of default HTTP cache-control headers. */
+    public static final String NO_REPLAY_HEADER = "X-ERP-No-Replay";
     static final int MAX_KEY_LENGTH = 100;
     private static final String PENDING_KEY_ATTRIBUTE = IdempotencyFilter.class.getName() + ".PENDING_KEY";
 
@@ -163,7 +165,8 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         try {
             if (pending.settled.compareAndSet(false, true)) {
                 String body = new String(wrapper.getContentAsByteArray(), StandardCharsets.UTF_8);
-                if (isSuccessful(wrapper.getStatus(), body)) {
+                if (isSuccessful(wrapper.getStatus(), body)
+                        && !"true".equals(wrapper.getHeader(NO_REPLAY_HEADER))) {
                     store.complete(pending.key, new StoredResponse(wrapper.getStatus(), wrapper.getContentType(), body));
                 } else {
                     store.release(pending.key);

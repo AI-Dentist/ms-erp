@@ -71,6 +71,24 @@ class IdempotencyFilterTest {
     }
 
     @Test
+    void explicitOneTimeResponseIsDeliveredButNeverReplayed() throws Exception {
+        MockHttpServletResponse first = run(post("one-time", BODY), (req, res) -> {
+            executions.incrementAndGet();
+            ((HttpServletResponse) res).setHeader(IdempotencyFilter.NO_REPLAY_HEADER, "true");
+            res.getWriter().write("{\"data\":{\"oneTime\":true}}");
+        });
+        assertThat(first.getContentAsString()).isEqualTo("{\"data\":{\"oneTime\":true}}");
+        assertThat(first.getHeader(IdempotencyFilter.REPLAYED_HEADER)).isNull();
+        MockHttpServletResponse second = run(post("one-time", BODY), okChain("{\"data\":{\"safe\":true}}"));
+        assertThat(second.getContentAsString()).isEqualTo("{\"data\":{\"safe\":true}}");
+        assertThat(second.getHeader(IdempotencyFilter.REPLAYED_HEADER)).isNull();
+        MockHttpServletResponse third = run(post("one-time", BODY), okChain("must not execute"));
+        assertThat(third.getContentAsString()).isEqualTo(second.getContentAsString());
+        assertThat(third.getHeader(IdempotencyFilter.REPLAYED_HEADER)).isEqualTo("true");
+        assertThat(executions).hasValue(2);
+    }
+
+    @Test
     void rejectsKeyReusedWithDifferentPayload() throws Exception {
         run(post("k-1", BODY), okChain("{\"data\":{}}"));
 
