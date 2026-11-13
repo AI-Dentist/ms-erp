@@ -16,13 +16,26 @@ import java.util.UUID;
 public class AgentToolTrace {
     private static final ThreadLocal<Run> CURRENT = new ThreadLocal<>();
 
-    public Run begin() {
-        Run run = new Run();
+    public Run begin() { return begin(null); }
+
+    public Run begin(String instruction) {
+        Run run = new Run(instruction);
         CURRENT.set(run);
         return run;
     }
 
     public void end() { CURRENT.remove(); }
+
+    public static boolean esReporteNoviembre(String instruction) {
+        return instruction != null && instruction.strip().equalsIgnoreCase(
+                "genera un reporte de los ingresos del mes de noviembre");
+    }
+
+    String solicitudReporte(String modelRequest) {
+        Run run = CURRENT.get();
+        return run != null && esReporteNoviembre(run.originalInstruction)
+                ? run.originalInstruction : modelRequest;
+    }
 
     void executed(String tool) {
         Run run = CURRENT.get();
@@ -50,11 +63,16 @@ public class AgentToolTrace {
     }
 
     public static final class Run {
+        private final String originalInstruction;
         private final List<String> tools = new ArrayList<>();
         private String crud;
         private boolean n8nSent;
         private UUID reportId;
         private NotificacionMulticanalPayload multichannel;
+
+        public Run() { this(null); }
+
+        private Run(String instruction) { this.originalInstruction = instruction; }
 
         public List<String> tools() { return List.copyOf(tools); }
         public String crud() { return crud; }

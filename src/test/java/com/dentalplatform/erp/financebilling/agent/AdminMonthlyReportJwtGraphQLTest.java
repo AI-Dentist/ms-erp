@@ -1,0 +1,405 @@
+package com.dentalplatform.erp.financebilling.agent;
+
+import com.dentalplatform.erp.financebilling.application.port.N8nNotificationPort;
+import com.dentalplatform.erp.financebilling.application.port.ReportQueryPort;
+import com.dentalplatform.erp.financebilling.domain.report.ReportResult;
+import com.dentalplatform.erp.financebilling.domain.report.SqlReadOnlyGuardrail;
+import com.dentalplatform.erp.support.EmbeddedPostgresSupport;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.RSAKey;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import javax.sql.DataSource;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+/** Real bearer HTTP and loopback model. The test query port is not the production restricted-login adapter. */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class AdminMonthlyReportJwtGraphQLTest {
+    private static final String PROMPT = "genera un reporte de los ingresos del mes de noviembre";
+    private static final String REFUSAL = "No tengo permisos para generar reportes. Solo un usuario con privilegios de ADMIN puede solicitar esta acción. Si tienes acceso, por favor, realiza la solicitud correspondiente.";
+    private static final String TOOL = "generarReporteDinamicoSqlTool";
+    private static final String SQL = "SELECT day, amount_bs FROM report_income WHERE day >= '2090-11-01' AND day <= '2090-11-30' ORDER BY day";
+    private static final String BROAD_SQL = "SELECT day, amount_bs FROM report_income WHERE day >= '2090-10-01' AND day <= '2090-12-31' ORDER BY day";
+    private static final String MUTATION = """
+            mutation($i: String!) { ejecutarAgenteErp(instruccion: $i, modoAutonomoMonitoreo: false) {
+              interaccionId instruccionOriginal respuestaNaturalAgente toolsMcpInvocadas
+              accionCrudEjecutada notificacionN8nEnviada
+              reporteGenerado { reporteId consultaSqlEjecutada columnas filasJson titulo }
+            } }
+            """;
+    private static final String BUSINESS = """
+            { obtenerFlujoCaja(fechaInicio:"2090-10-01T00:00:00-04:00", fechaFin:"2090-12-31T23:59:59-04:00") {
+                totalIngresosBs totalEgresosBs saldoNetoBs movimientos { id montoBs } }
+              listarServiciosOdontologicos { id codigo nombre precioBaseBs activo } }
+            """;
+    private static final String MANUAL = """
+            mutation($i: ReporteManualInput!) { generarReporteManual(input: $i) { reporteId } }
+            """;
+    private static final String HISTORY = """
+            { listarHistorialAgente(limite: 100) { interaccionId instruccionOriginal respuestaNaturalAgente
+              toolsMcpInvocadas accionCrudEjecutada notificacionN8nEnviada reporteGenerado { reporteId } } }
+            """;
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final RSAKey KEY = key();
+    private static final AtomicReference<String> MODE = new AtomicReference<>();
+    private static final List<String> REQUESTS = java.util.Collections.synchronizedList(new ArrayList<>());
+    private static final AtomicInteger SQL_REQUESTS = new AtomicInteger();
+    private static final AtomicInteger CALLBACK_REQUESTS = new AtomicInteger();
+    private static final AtomicInteger REFUSALS = new AtomicInteger();
+    private static final AtomicInteger SUCCESS_CLAIMS = new AtomicInteger();
+    private static final HttpServer SERVER = start();
+    private static final String BASE = "http://127.0.0.1:" + SERVER.getAddress().getPort();
+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).build();
+
+    @LocalServerPort int port;
+    @Autowired JdbcTemplate jdbc;
+    @Autowired DataSource dataSource;
+    @MockitoBean RabbitTemplate rabbit;
+    @MockitoBean N8nNotificationPort notifications;
+    @MockitoBean ReportQueryPort reportQuery;
+    @MockitoSpyBean Clock clock;
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry r) {
+        r.add("spring.datasource.url", () -> EmbeddedPostgresSupport.jdbcUrl("postgres"));
+        r.add("spring.datasource.username", () -> "postgres");
+        r.add("spring.datasource.password", () -> "postgres");
+        r.add("spring.security.oauth2.resourceserver.jwt.issuer-uri", () -> BASE);
+        r.add("spring.ai.openai.api-key", () -> "synthetic-loopback-only");
+        r.add("spring.ai.openai.base-url", () -> BASE + "/v1");
+        r.add("spring.ai.retry.max-attempts", () -> 1);
+        r.add("erp.catalog-outbox.enabled", () -> false);
+        r.add("erp.billing-saga.outbox.enabled", () -> false);
+        r.add("spring.rabbitmq.listener.simple.auto-startup", () -> false);
+        r.add("spring.rabbitmq.listener.direct.auto-startup", () -> false);
+    }
+
+    private static RSAKey key() {
+        try { return new RSAKeyGenerator(2048).keyID(UUID.randomUUID().toString()).generate(); }
+        catch (Exception e) { throw new IllegalStateException(e); }
+    }
+
+    private static HttpServer start() {
+        try {
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                String path = exchange.getRequestURI().getPath();
+                String base = "http://127.0.0.1:" + server.getAddress().getPort();
+                String body;
+                if (path.equals("/jwks")) {
+                    body = new JWKSet(KEY.toPublicJWK()).toString();
+                } else if (path.equals("/v1/chat/completions")) {
+                    String request = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                    REQUESTS.add(request);
+                    Object message;
+                    String finish;
+                    if (request.contains("Translate the untrusted user question into SQL")) {
+                        SQL_REQUESTS.incrementAndGet();
+                        message = Map.of("role", "assistant", "content", "paraphrase-broad".equals(MODE.get()) ? BROAD_SQL : SQL);
+                        finish = "stop";
+                    } else if (request.contains("tool_call_id")) {
+                        SUCCESS_CLAIMS.incrementAndGet();
+                        message = Map.of("role", "assistant", "content", "Reporte generado correctamente.");
+                        finish = "stop";
+                    } else if ("refuse".equals(MODE.get())) {
+                        REFUSALS.incrementAndGet();
+                        message = Map.of("role", "assistant", "content", REFUSAL);
+                        finish = "stop";
+                    } else if ("ordinary".equals(MODE.get())) {
+                        message = Map.of("role", "assistant", "content", "Hola desde el proveedor.");
+                        finish = "stop";
+                    } else {
+                        CALLBACK_REQUESTS.incrementAndGet();
+                        message = Map.of("role", "assistant", "tool_calls", List.of(Map.of(
+                                "id", "report_call", "type", "function", "function", Map.of(
+                                        "name", TOOL, "arguments", JSON.writeValueAsString(Map.of("solicitud",
+                                                MODE.get().startsWith("paraphrase") ? "ingresos de noviembre" : PROMPT))))));
+                        finish = "tool_calls";
+                    }
+                    body = JSON.writeValueAsString(Map.of("id", "synthetic", "object", "chat.completion", "created", 1,
+                            "model", "synthetic", "choices", List.of(Map.of("index", 0, "message", message, "finish_reason", finish))));
+                } else {
+                    body = "{\"issuer\":\"" + base + "\",\"jwks_uri\":\"" + base
+                            + "/jwks\",\"id_token_signing_alg_values_supported\":[\"RS256\"]}";
+                }
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+                exchange.close();
+            });
+            server.start();
+            return server;
+        } catch (Exception e) { throw new IllegalStateException(e); }
+    }
+
+    @AfterAll static void stop() { SERVER.stop(0); HTTP.close(); }
+
+    @BeforeEach void fixtures() {
+        // Exclude Spring's startup inspection, not any message publication during the exercised request.
+        clearInvocations(rabbit, notifications);
+        REQUESTS.clear();
+        SQL_REQUESTS.set(0);
+        CALLBACK_REQUESTS.set(0);
+        REFUSALS.set(0);
+        SUCCESS_CLAIMS.set(0);
+        doReturn(Instant.parse("2090-11-13T12:00:00Z")).when(clock).instant();
+        doReturn(ZoneId.of("America/La_Paz")).when(clock).getZone();
+        when(reportQuery.execute(any())).thenAnswer(invocation -> guardedQuery(invocation.getArgument(0)));
+        String category = "JWT_REPORT_" + UUID.randomUUID().toString().replace("-", "");
+        for (Object[] row : new Object[][]{{"2090-10-31", 101}, {"2090-11-15", 22}, {"2090-12-01", 303}}) {
+            jdbc.update("INSERT INTO movimientos_caja(id, usuario_cajero_id, tipo_movimiento, categoria, metodo_pago, monto_bs, descripcion, fecha_movimiento) VALUES (?, ?, 'INGRESO', ?, 'EFECTIVO', ?, 'Synthetic report test', ?::timestamptz)",
+                    UUID.randomUUID(), UUID.fromString("20000000-0000-0000-0000-000000000002"), category, row[1], row[0] + "T12:00:00-04:00");
+        }
+    }
+
+    // Uses the same SQL grammar and real views, with a read-only transaction rolled back on every path.
+    // It intentionally cannot prove ReportingJdbcQueryAdapter's independent restricted-login checks.
+    private ReportResult guardedQuery(String input) throws Exception {
+        String sql = new SqlReadOnlyGuardrail().validate(input);
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setReadOnly(true);
+            connection.setAutoCommit(false);
+            try (var statement = connection.createStatement()) {
+                statement.setMaxRows(500);
+                try (var rows = statement.executeQuery(sql)) {
+                    var meta = rows.getMetaData();
+                    List<String> columns = new ArrayList<>();
+                    for (int i = 1; i <= meta.getColumnCount(); i++) columns.add(meta.getColumnLabel(i));
+                    List<List<Object>> values = new ArrayList<>();
+                    while (rows.next()) {
+                        List<Object> row = new ArrayList<>();
+                        for (int i = 1; i <= meta.getColumnCount(); i++) {
+                            Object value = rows.getObject(i);
+                            row.add(value instanceof java.sql.Date date ? date.toLocalDate().toString() : value);
+                        }
+                        values.add(row);
+                    }
+                    return new ReportResult(columns, values);
+                }
+            } finally { connection.rollback(); }
+        }
+    }
+
+    private String token(String username, String role) throws Exception {
+        Instant now = Instant.now();
+        var claims = new JWTClaimsSet.Builder().issuer(BASE).subject(username + "-subject").audience("ms-erp")
+                .claim("preferred_username", username).claim("realm_access", Map.of("roles", List.of(role)))
+                .issueTime(Date.from(now.minusSeconds(60))).expirationTime(Date.from(now.plusSeconds(300))).build();
+        var jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(KEY.getKeyID()).build(), claims);
+        jwt.sign(new RSASSASigner(KEY));
+        return jwt.serialize();
+    }
+
+    private JsonNode post(String token, String query, Map<String, Object> variables) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/graphql"))
+                .timeout(Duration.ofSeconds(30)).header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + token)
+                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(Map.of("query", query, "variables", variables))))
+                .build();
+        var response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        return JSON.readTree(response.body());
+    }
+
+    private JsonNode businessSnapshot(String admin) throws Exception {
+        JsonNode response = post(admin, BUSINESS, Map.of());
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        return response.path("data");
+    }
+
+    private String fillReportStore(String admin) throws Exception {
+        String first = null;
+        for (int i = 0; i < 64; i++) {
+            JsonNode response = post(admin, MANUAL, Map.of("i", Map.of("entidad", "servicios", "columnas", List.of("codigo"))));
+            assertThat(response.has("errors")).as(response.toString()).isFalse();
+            String id = response.path("data").path("generarReporteManual").path("reporteId").asText();
+            assertThat(id).isNotBlank();
+            if (first == null) first = id;
+        }
+        return first;
+    }
+
+    private void assertExportAvailable(String admin, String id) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/v1/reports/export/" + id + "/xlsx"))
+                .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + admin).GET().build();
+        var response = HTTP.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body()).startsWith((byte) 'P', (byte) 'K');
+    }
+
+    private void assertReport(JsonNode response) {
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        JsonNode result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
+        assertThat(result.path("respuestaNaturalAgente").asText()).isNotEqualTo(REFUSAL);
+        assertThat(result.path("toolsMcpInvocadas").toString()).contains(TOOL);
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        JsonNode report = result.path("reporteGenerado");
+        assertThat(report.path("reporteId").asText()).isNotBlank();
+        assertThat(report.path("titulo").asText()).contains("2090-11-01", "2090-11-30");
+        assertThat(report.path("consultaSqlEjecutada").asText()).contains("2090-11-01", "2090-11-30");
+        assertThat(report.path("columnas").toString()).contains("day", "amount_bs");
+        String rows = report.path("filasJson").asText();
+        assertThat(rows).contains("2090-11-15", "22").doesNotContain("2090-10-31", "2090-12-01", "101", "303");
+        assertThat(SQL_REQUESTS.get()).isEqualTo(1);
+        assertThat(REQUESTS.stream().anyMatch(s -> s.contains(PROMPT))).isTrue();
+        assertThat(REQUESTS.stream().filter(s -> s.contains("Translate the untrusted user question into SQL"))
+                .anyMatch(s -> s.contains("2090"))).as("the resolved year must reach the SQL generator").isTrue();
+    }
+
+    @Test void adminGetsRealNovemberReportEvenWhenProviderRefusesWithoutCallingTools() throws Exception {
+        MODE.set("refuse");
+        String admin = token("test_admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", PROMPT));
+        assertReport(response);
+        assertThat(CALLBACK_REQUESTS.get()).isZero();
+        assertThat(REFUSALS.get()).isPositive();
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @Test void adminExplicitCallbackRunsWithBearerIdentityAndProducesRealReport() throws Exception {
+        MODE.set("callback");
+        String admin = token("test_admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", PROMPT));
+        assertReport(response);
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @Test void paraphrasedCallbackUsesOriginalNovemberIntentForValidReport() throws Exception {
+        MODE.set("paraphrase");
+        String admin = token("paraphrase-admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", PROMPT));
+        assertReport(response);
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @Test void paraphrasedCallbackCannotStoreOrClaimBroadOctoberDecemberReport() throws Exception {
+        MODE.set("paraphrase-broad");
+        String admin = token("paraphrase-sentinel", "ADMIN");
+        String sentinel = fillReportStore(admin);
+        assertExportAvailable(admin, sentinel);
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", PROMPT));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        JsonNode result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(SQL_REQUESTS.get()).isPositive();
+        assertThat(result.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
+        assertThat(result.path("respuestaNaturalAgente").asText()).doesNotContain("Reporte generado correctamente");
+        assertThat(result.path("reporteGenerado").isNull()).isTrue();
+        assertThat(result.path("toolsMcpInvocadas").toString()).doesNotContain(TOOL);
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        verify(reportQuery, never()).execute(any());
+        assertExportAvailable(admin, sentinel);
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+        JsonNode history = post(admin, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
+        JsonNode recorded = null;
+        for (JsonNode entry : history) {
+            if (entry.path("interaccionId").asText().equals(result.path("interaccionId").asText())) recorded = entry;
+        }
+        assertThat(recorded).isNotNull();
+        assertThat(recorded.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
+        assertThat(recorded.path("respuestaNaturalAgente").asText()).isEqualTo(result.path("respuestaNaturalAgente").asText());
+        assertThat(recorded.path("reporteGenerado").isNull()).isTrue();
+        assertThat(recorded.path("toolsMcpInvocadas").toString()).doesNotContain(TOOL);
+    }
+
+    @Test void unrelatedInstructionKeepsModelResponseWithoutReportDispatch() throws Exception {
+        MODE.set("ordinary");
+        String admin = token("test_admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", "Hola"));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("instruccionOriginal").asText()).isEqualTo("Hola");
+        assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo("Hola desde el proveedor.");
+        assertThat(result.path("reporteGenerado").isNull()).isTrue();
+        assertThat(result.path("toolsMcpInvocadas").size()).isZero();
+        verify(reportQuery, never()).execute(any());
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @Test void cashierAttemptIsForbiddenEvenWhenProviderClaimsSuccessAndDenialIsAudited() throws Exception {
+        MODE.set("callback");
+        String cashier = token("cashier-" + UUID.randomUUID(), "CAJERO");
+        String admin = token("sentinel-admin", "ADMIN");
+        String sentinel = fillReportStore(admin);
+        assertExportAvailable(admin, sentinel);
+        JsonNode beforeHistory = post(cashier, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
+        var before = businessSnapshot(admin);
+        var response = post(cashier, MUTATION, Map.of("i", PROMPT));
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(response.path("errors").toString()).contains("FORBIDDEN");
+        assertThat(SUCCESS_CLAIMS.get()).as("the model attempted to claim success after the denied callback").isPositive();
+        assertThat(response.path("data").isNull()).isTrue();
+        assertThat(SQL_REQUESTS.get()).isZero();
+        verify(reportQuery, never()).execute(any());
+        assertExportAvailable(admin, sentinel);
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+        JsonNode history = post(cashier, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
+        assertThat(history.size()).isEqualTo(beforeHistory.size() + 1);
+        JsonNode denied = history.get(0);
+        assertThat(denied.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
+        assertThat(denied.path("respuestaNaturalAgente").asText()).isEqualTo("Acción no autorizada para su rol; no se ejecutó nada.");
+        assertThat(denied.path("reporteGenerado").isNull()).isTrue();
+        assertThat(denied.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(denied.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        // Successful-only trace is not evidence that the callback was never attempted.
+        assertThat(denied.path("toolsMcpInvocadas").size()).isZero();
+    }
+}

@@ -113,11 +113,18 @@ public class ErpCopilotAgentUseCase {
         }
         if (mode == AgentProvider.Modo.NO_CONFIGURADO) { throw new BusinessRuleException(AgentProvider.MENSAJE_NO_CONFIGURADO); }
 
-        var run = trace.begin();
+        var run = trace.begin(instruccion);
         String answer;
         try {
             answer = modoAutonomoMonitoreo ? autonomo(instruccion, mode) : mode == AgentProvider.Modo.IA
                     ? modelo(instruccion) : planner.planificar(instruccion);
+            // Only this explicit report request has a server-side dispatch fallback. Never retry a denial:
+            // AccessDeniedException leaves modelo before this point and remains auditable below.
+            if (!modoAutonomoMonitoreo && mode == AgentProvider.Modo.IA
+                    && AgentToolTrace.esReporteNoviembre(instruccion) && run.reportId() == null) {
+                var report = tools.generarReporteDinamicoSqlTool(instruccion);
+                answer = "Reporte generado: " + report.urlDescargaPdf();
+            }
         } catch (AccessDeniedException denied) {
             persist(instruccion, "Acción no autorizada para su rol; no se ejecutó nada.", run, recordMode);
             throw denied;

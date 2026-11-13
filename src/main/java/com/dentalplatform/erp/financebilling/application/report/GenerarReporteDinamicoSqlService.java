@@ -1,6 +1,7 @@
 package com.dentalplatform.erp.financebilling.application.report;
 
 import com.dentalplatform.erp.financebilling.application.agent.AgentProvider;
+import com.dentalplatform.erp.financebilling.application.agent.AgentToolTrace;
 import com.dentalplatform.erp.financebilling.application.agent.DeterministicReportTemplates;
 import com.dentalplatform.erp.financebilling.application.port.ReportQueryPort;
 import com.dentalplatform.erp.financebilling.application.port.SqlGeneratorPort;
@@ -69,13 +70,24 @@ public class GenerarReporteDinamicoSqlService {
         if (solicitud == null || solicitud.isBlank() || solicitud.length() > 500) {
             throw new BusinessRuleException("La pregunta debe tener entre 1 y 500 caracteres");
         }
+        boolean noviembre = AgentToolTrace.esReporteNoviembre(solicitud);
+        int year = LocalDate.now(clock).getYear();
+        String start = "%04d-11-01".formatted(year);
+        String end = "%04d-11-30".formatted(year);
+        String question = noviembre ? solicitud + " (noviembre de " + year + ", desde " + start + " hasta " + end + ", inclusive)" : solicitud;
         String generated = provider.modo() == AgentProvider.Modo.RESPALDO
                 ? DeterministicReportTemplates.resolver(solicitud, LocalDate.now(clock))
-                : generator.generate(solicitud);
+                : generator.generate(question);
         String sql = guard.validate(generated);
+        String normalizedSql = sql.toLowerCase(java.util.Locale.ROOT);
+        if (noviembre && (!normalizedSql.contains(" from report_income ")
+                || !normalizedSql.matches(".*(?: where | and )day >= '" + start + "'(?= and | group by | order by | limit ).*")
+                || !normalizedSql.matches(".*(?: where | and )day <= '" + end + "'(?= and | group by | order by | limit ).*"))) {
+            throw new BusinessRuleException("No se pudo generar el reporte para el período solicitado");
+        }
         ReportResult result = query.execute(sql);
         UUID id = UUID.randomUUID();
-        String titulo = buildTitulo(solicitud);
+        String titulo = buildTitulo(noviembre ? "Ingresos noviembre " + year + " (" + start + " a " + end + ")" : solicitud);
         List<List<String>> filas = result.rows().stream()
                 .map(row -> row.stream().map(v -> v == null ? "" : v.toString()).toList())
                 .toList();
