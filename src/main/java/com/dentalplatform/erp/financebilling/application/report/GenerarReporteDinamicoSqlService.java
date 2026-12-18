@@ -66,15 +66,20 @@ public class GenerarReporteDinamicoSqlService {
 
     @PreAuthorize("hasRole('ADMIN')")
     @Transactional(readOnly = true)
-    public Generado ejecutar(String solicitud) {
-        if (solicitud == null || solicitud.isBlank() || solicitud.length() > 500) {
+    public Generado ejecutar(String solicitudCallback, String solicitudNoviembreOriginal) {
+        if (solicitudCallback == null || solicitudCallback.isBlank() || solicitudCallback.length() > 500) {
             throw new BusinessRuleException("La pregunta debe tener entre 1 y 500 caracteres");
         }
+        String solicitud = solicitudNoviembreOriginal != null ? solicitudNoviembreOriginal : solicitudCallback;
         boolean noviembre = AgentToolTrace.esReporteNoviembre(solicitud);
         int year = LocalDate.now(clock).getYear();
         LocalDate start = LocalDate.of(year, 11, 1);
         LocalDate end = LocalDate.of(year, 11, 30);
         String question = noviembre ? solicitud + " (noviembre de " + year + ", desde " + start + " hasta " + end + ", inclusive)" : solicitud;
+        if (noviembre && !solicitud.equals(solicitudCallback)) {
+            question += "\nConserva los filtros de negocio del siguiente argumento sin cambiar el período anterior:\n"
+                    + solicitudCallback;
+        }
         String generated = provider.modo() == AgentProvider.Modo.RESPALDO
                 ? DeterministicReportTemplates.resolver(solicitud, LocalDate.now(clock))
                 : generator.generate(question);

@@ -223,7 +223,7 @@ public class ErpMcpToolsService {
     @PreAuthorize(ADMIN)
     public ReporteTool generarReporteDinamicoSqlTool(
             @ToolParam(description = "Solicitud del reporte en lenguaje natural, hasta 500 caracteres") String solicitud) {
-        var generated = reports.ejecutar(trace.solicitudReporte(solicitud));
+        var generated = reports.ejecutar(solicitud, trace.solicitudNoviembreOriginal());
         var report = generated.reporte();
         trace.executed("generarReporteDinamicoSqlTool");
         trace.report(report.reporteId());

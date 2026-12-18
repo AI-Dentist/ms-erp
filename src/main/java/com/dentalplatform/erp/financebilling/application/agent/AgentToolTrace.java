@@ -31,10 +31,9 @@ public class AgentToolTrace {
                 "genera un reporte de los ingresos del mes de noviembre");
     }
 
-    String solicitudReporte(String modelRequest) {
+    String solicitudNoviembreOriginal() {
         Run run = CURRENT.get();
-        return run != null && esReporteNoviembre(run.originalInstruction)
-                ? run.originalInstruction : modelRequest;
+        return run != null && esReporteNoviembre(run.originalInstruction) ? run.originalInstruction : null;
     }
 
     void executed(String tool) {

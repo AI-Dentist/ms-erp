@@ -61,6 +61,7 @@ class AdminMonthlyReportJwtGraphQLTest {
     private static final String PROMPT = "genera un reporte de los ingresos del mes de noviembre";
     private static final String REFUSAL = "No tengo permisos para generar reportes. Solo un usuario con privilegios de ADMIN puede solicitar esta acción. Si tienes acceso, por favor, realiza la solicitud correspondiente.";
     private static final String TOOL = "generarReporteDinamicoSqlTool";
+    private static final String TRANSFER_REQUEST = "ingresos de octubre, solo transferencias bancarias";
     private static final String SQL = "SELECT day, amount_bs FROM report_income WHERE day >= '2090-11-01' AND day <= '2090-11-30' ORDER BY day";
     private static final String BROAD_SQL = "SELECT day, amount_bs FROM report_income WHERE day >= '2090-10-01' AND day <= '2090-12-31' ORDER BY day";
     private static final String MUTATION = """
@@ -139,7 +140,9 @@ class AdminMonthlyReportJwtGraphQLTest {
                     String finish;
                     if (request.contains("Translate the untrusted user question into SQL")) {
                         SQL_REQUESTS.incrementAndGet();
-                        message = Map.of("role", "assistant", "content", GENERATED_SQL.get());
+                        String sql = "transfer".equals(MODE.get()) && !request.contains(TRANSFER_REQUEST)
+                                ? GENERATED_SQL.get().replace(" AND payment_method = 'TRANSFERENCIA'", "") : GENERATED_SQL.get();
+                        message = Map.of("role", "assistant", "content", sql);
                         finish = "stop";
                     } else if (request.contains("tool_call_id")) {
                         SUCCESS_CLAIMS.incrementAndGet();
@@ -154,10 +157,14 @@ class AdminMonthlyReportJwtGraphQLTest {
                         finish = "stop";
                     } else {
                         CALLBACK_REQUESTS.incrementAndGet();
+                        String callback = switch (MODE.get()) {
+                            case "transfer" -> TRANSFER_REQUEST;
+                            case "paraphrase" -> "ingresos de noviembre";
+                            default -> PROMPT;
+                        };
                         message = Map.of("role", "assistant", "tool_calls", List.of(Map.of(
                                 "id", "report_call", "type", "function", "function", Map.of(
-                                        "name", TOOL, "arguments", JSON.writeValueAsString(Map.of("solicitud",
-                                                MODE.get().startsWith("paraphrase") ? "ingresos de noviembre" : PROMPT))))));
+                                        "name", TOOL, "arguments", JSON.writeValueAsString(Map.of("solicitud", callback))))));
                         finish = "tool_calls";
                     }
                     body = JSON.writeValueAsString(Map.of("id", "synthetic", "object", "chat.completion", "created", 1,
@@ -324,6 +331,40 @@ class AdminMonthlyReportJwtGraphQLTest {
         var response = post(admin, MUTATION, Map.of("i", PROMPT));
         assertReport(response);
         assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @Test void novemberCallbackKeepsTransferFilterWithoutReplacingAuthoritativeMonth() throws Exception {
+        MODE.set("transfer");
+        doReturn(Instant.parse("2091-11-13T12:00:00Z")).when(clock).instant();
+        String sql = SQL.replace("2090", "2091").replace(" ORDER BY", " AND payment_method = 'TRANSFERENCIA' ORDER BY");
+        GENERATED_SQL.set(sql);
+        for (Object[] row : new Object[][]{{"EFECTIVO", 22, "2091-11-15"}, {"TRANSFERENCIA", 67, "2091-11-16"}}) {
+            jdbc.update("INSERT INTO movimientos_caja(id, usuario_cajero_id, tipo_movimiento, categoria, metodo_pago, monto_bs, descripcion, fecha_movimiento) VALUES (?, ?, 'INGRESO', 'JWT_REPORT_TRANSFER', ?, ?, 'Synthetic transfer test', ?::timestamptz)",
+                    UUID.randomUUID(), UUID.fromString("20000000-0000-0000-0000-000000000002"), row[0], row[1], row[2] + "T12:00:00-04:00");
+        }
+        String admin = token("transfer-admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", PROMPT));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo("Reporte generado correctamente.");
+        assertThat(result.path("toolsMcpInvocadas").toString()).isEqualTo("[\"" + TOOL + "\"]");
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(SQL_REQUESTS.get()).isEqualTo(1);
+        assertThat(REQUESTS.stream().filter(s -> s.contains("Translate the untrusted user question into SQL"))
+                .findFirst().orElseThrow()).contains(TRANSFER_REQUEST, PROMPT, "2091-11-01", "2091-11-30");
+        var report = result.path("reporteGenerado");
+        assertThat(report.path("reporteId").asText()).isNotBlank();
+        assertThat(report.path("titulo").asText()).isEqualTo("Ingresos noviembre 2091 (2091-11-01 a 2091-11-30)");
+        assertThat(report.path("consultaSqlEjecutada").asText()).isEqualTo(sql + " LIMIT 500");
+        var rows = JSON.readTree(report.path("filasJson").asText());
+        assertThat(rows.size()).isEqualTo(1);
+        assertThat(rows.get(0).get(0).asText()).isEqualTo("2091-11-16");
+        assertThat(rows.get(0).get(1).decimalValue()).isEqualByComparingTo("67");
         assertThat(businessSnapshot(admin)).isEqualTo(before);
         verifyNoInteractions(notifications, rabbit);
     }
