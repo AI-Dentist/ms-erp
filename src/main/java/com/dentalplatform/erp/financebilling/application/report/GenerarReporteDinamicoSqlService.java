@@ -72,17 +72,14 @@ public class GenerarReporteDinamicoSqlService {
         }
         boolean noviembre = AgentToolTrace.esReporteNoviembre(solicitud);
         int year = LocalDate.now(clock).getYear();
-        String start = "%04d-11-01".formatted(year);
-        String end = "%04d-11-30".formatted(year);
+        LocalDate start = LocalDate.of(year, 11, 1);
+        LocalDate end = LocalDate.of(year, 11, 30);
         String question = noviembre ? solicitud + " (noviembre de " + year + ", desde " + start + " hasta " + end + ", inclusive)" : solicitud;
         String generated = provider.modo() == AgentProvider.Modo.RESPALDO
                 ? DeterministicReportTemplates.resolver(solicitud, LocalDate.now(clock))
                 : generator.generate(question);
         String sql = guard.validate(generated);
-        String normalizedSql = sql.toLowerCase(java.util.Locale.ROOT);
-        if (noviembre && (!normalizedSql.contains(" from report_income ")
-                || !normalizedSql.matches(".*(?: where | and )day >= '" + start + "'(?= and | group by | order by | limit ).*")
-                || !normalizedSql.matches(".*(?: where | and )day <= '" + end + "'(?= and | group by | order by | limit ).*"))) {
+        if (noviembre && !NovemberReportPeriod.matches(sql, start, end)) {
             throw new BusinessRuleException("No se pudo generar el reporte para el período solicitado");
         }
         ReportResult result = query.execute(sql);

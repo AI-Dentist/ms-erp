@@ -17,6 +17,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -83,6 +85,7 @@ class AdminMonthlyReportJwtGraphQLTest {
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final RSAKey KEY = key();
     private static final AtomicReference<String> MODE = new AtomicReference<>();
+    private static final AtomicReference<String> GENERATED_SQL = new AtomicReference<>();
     private static final List<String> REQUESTS = java.util.Collections.synchronizedList(new ArrayList<>());
     private static final AtomicInteger SQL_REQUESTS = new AtomicInteger();
     private static final AtomicInteger CALLBACK_REQUESTS = new AtomicInteger();
@@ -136,7 +139,7 @@ class AdminMonthlyReportJwtGraphQLTest {
                     String finish;
                     if (request.contains("Translate the untrusted user question into SQL")) {
                         SQL_REQUESTS.incrementAndGet();
-                        message = Map.of("role", "assistant", "content", "paraphrase-broad".equals(MODE.get()) ? BROAD_SQL : SQL);
+                        message = Map.of("role", "assistant", "content", GENERATED_SQL.get());
                         finish = "stop";
                     } else if (request.contains("tool_call_id")) {
                         SUCCESS_CLAIMS.incrementAndGet();
@@ -180,6 +183,7 @@ class AdminMonthlyReportJwtGraphQLTest {
         // Exclude Spring's startup inspection, not any message publication during the exercised request.
         clearInvocations(rabbit, notifications);
         REQUESTS.clear();
+        GENERATED_SQL.set(SQL);
         SQL_REQUESTS.set(0);
         CALLBACK_REQUESTS.set(0);
         REFUSALS.set(0);
@@ -324,8 +328,41 @@ class AdminMonthlyReportJwtGraphQLTest {
         verifyNoInteractions(notifications, rabbit);
     }
 
-    @Test void paraphrasedCallbackCannotStoreOrClaimBroadOctoberDecemberReport() throws Exception {
-        MODE.set("paraphrase-broad");
+    @Test void equivalentHalfOpenDateWindowReturnsBothBoundaryDaysAndKeepsPaymentFilter() throws Exception {
+        MODE.set("paraphrase");
+        String halfOpen = SQL.replace("<= '2090-11-30'", "< '2090-12-01' AND payment_method = 'TRANSFERENCIA'");
+        GENERATED_SQL.set(halfOpen);
+        for (String instant : List.of("2090-10-31T23:59:59", "2090-11-01T00:00:00", "2090-11-30T23:59:59", "2090-12-01T00:00:00")) {
+            jdbc.update("INSERT INTO movimientos_caja(id, usuario_cajero_id, tipo_movimiento, categoria, metodo_pago, monto_bs, descripcion, fecha_movimiento) VALUES (?, ?, 'INGRESO', 'JWT_REPORT_BOUNDARY', 'TRANSFERENCIA', 15, 'Synthetic boundary test', ?::timestamptz)",
+                    UUID.randomUUID(), UUID.fromString("20000000-0000-0000-0000-000000000002"), instant + "-04:00");
+        }
+        String admin = token("half-open-admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", PROMPT));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo("Reporte generado correctamente.");
+        assertThat(result.path("toolsMcpInvocadas").toString()).isEqualTo("[\"" + TOOL + "\"]");
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        var report = result.path("reporteGenerado");
+        assertThat(report.path("reporteId").asText()).isNotBlank();
+        assertThat(report.path("titulo").asText()).isEqualTo("Ingresos noviembre 2090 (2090-11-01 a 2090-11-30)");
+        assertThat(report.path("consultaSqlEjecutada").asText()).isEqualTo(halfOpen + " LIMIT 500");
+        var dates = new ArrayList<String>();
+        JSON.readTree(report.path("filasJson").asText()).forEach(row -> dates.add(row.get(0).asText()));
+        assertThat(dates).containsExactly("2090-11-01", "2090-11-30");
+        assertThat(SQL_REQUESTS.get()).isEqualTo(1);
+        verify(reportQuery).execute(halfOpen + " LIMIT 500");
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void paraphrasedCallbackCannotStoreOrClaimWrongPeriod(boolean narrowed) throws Exception {
+        MODE.set("paraphrase");
+        GENERATED_SQL.set(narrowed ? SQL.replace(" ORDER BY", " AND day >= '2090-11-15' ORDER BY") : BROAD_SQL);
         String admin = token("paraphrase-sentinel", "ADMIN");
         String sentinel = fillReportStore(admin);
         assertExportAvailable(admin, sentinel);
@@ -336,7 +373,8 @@ class AdminMonthlyReportJwtGraphQLTest {
         assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
         assertThat(SQL_REQUESTS.get()).isPositive();
         assertThat(result.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
-        assertThat(result.path("respuestaNaturalAgente").asText()).doesNotContain("Reporte generado correctamente");
+        assertThat(result.path("respuestaNaturalAgente").asText())
+                .isEqualTo("No se pudo completar la solicitud: No se pudo generar el reporte para el período solicitado");
         assertThat(result.path("reporteGenerado").isNull()).isTrue();
         assertThat(result.path("toolsMcpInvocadas").toString()).doesNotContain(TOOL);
         assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
