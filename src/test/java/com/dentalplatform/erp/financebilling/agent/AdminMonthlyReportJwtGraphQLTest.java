@@ -1,5 +1,6 @@
 package com.dentalplatform.erp.financebilling.agent;
 
+import com.dentalplatform.erp.financebilling.application.agent.AgentProvider;
 import com.dentalplatform.erp.financebilling.application.port.N8nNotificationPort;
 import com.dentalplatform.erp.financebilling.application.port.ReportQueryPort;
 import com.dentalplatform.erp.financebilling.domain.report.ReportResult;
@@ -62,6 +63,7 @@ class AdminMonthlyReportJwtGraphQLTest {
     private static final String REFUSAL = "No tengo permisos para generar reportes. Solo un usuario con privilegios de ADMIN puede solicitar esta acción. Si tienes acceso, por favor, realiza la solicitud correspondiente.";
     private static final String TOOL = "generarReporteDinamicoSqlTool";
     private static final String TRANSFER_REQUEST = "ingresos de octubre, solo transferencias bancarias";
+    private static final String YEAR_PROMPT = "Genera un reporte de los ingresos del mes de noviembre de 2088.";
     private static final String SQL = "SELECT day, amount_bs FROM report_income WHERE day >= '2090-11-01' AND day <= '2090-11-30' ORDER BY day";
     private static final String BROAD_SQL = "SELECT day, amount_bs FROM report_income WHERE day >= '2090-10-01' AND day <= '2090-12-31' ORDER BY day";
     private static final String MUTATION = """
@@ -103,6 +105,7 @@ class AdminMonthlyReportJwtGraphQLTest {
     @MockitoBean N8nNotificationPort notifications;
     @MockitoBean ReportQueryPort reportQuery;
     @MockitoSpyBean Clock clock;
+    @MockitoSpyBean AgentProvider provider;
 
     @DynamicPropertySource
     static void properties(DynamicPropertyRegistry r) {
@@ -369,6 +372,95 @@ class AdminMonthlyReportJwtGraphQLTest {
         verifyNoInteractions(notifications, rabbit);
     }
 
+    @Test void explicitNovemberYearOverridesConflictingClockAndCallbackAndKeepsHalfOpenTransferWindow() throws Exception {
+        MODE.set("transfer");
+        String sql = "SELECT day, amount_bs FROM report_income WHERE day >= '2088-11-01' AND day < '2088-12-01'"
+                + " AND day <> '2088-12-01' AND payment_method = 'TRANSFERENCIA' ORDER BY day";
+        GENERATED_SQL.set(sql);
+        insertIncome("2088-10-31T23:59:59", "TRANSFERENCIA", 101);
+        insertIncome("2088-11-01T00:00:00", "TRANSFERENCIA", 11);
+        insertIncome("2088-11-15T12:00:00", "EFECTIVO", 22);
+        insertIncome("2088-11-30T23:59:59", "TRANSFERENCIA", 30);
+        insertIncome("2088-12-01T00:00:00", "TRANSFERENCIA", 303);
+        String admin = token("explicit-transfer-admin", "ADMIN");
+        var before = post(admin, BUSINESS.replace("2090", "2088"), Map.of());
+        var response = post(admin, MUTATION, Map.of("i", YEAR_PROMPT));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("instruccionOriginal").asText()).isEqualTo(YEAR_PROMPT);
+        assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo("Reporte generado correctamente.");
+        assertThat(result.path("toolsMcpInvocadas").toString()).isEqualTo("[\"" + TOOL + "\"]");
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        var report = result.path("reporteGenerado");
+        assertThat(report.path("titulo").asText()).isEqualTo("Ingresos noviembre 2088 (2088-11-01 a 2088-11-30)");
+        assertThat(report.path("consultaSqlEjecutada").asText()).isEqualTo(sql + " LIMIT 500");
+        assertThat(JSON.readTree(report.path("filasJson").asText())).isEqualTo(JSON.readTree("[[\"2088-11-01\",11.00],[\"2088-11-30\",30.00]]"));
+        assertExportAvailable(admin, report.path("reporteId").asText());
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(SQL_REQUESTS.get()).isEqualTo(1);
+        assertThat(REQUESTS.stream().filter(s -> s.contains("Translate the untrusted user question into SQL"))
+                .findFirst().orElseThrow()).contains(YEAR_PROMPT, TRANSFER_REQUEST, "2088-11-01", "2088-11-30")
+                .doesNotContain("2090-11-01");
+        assertThat(post(admin, BUSINESS.replace("2090", "2088"), Map.of())).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @Test void explicitNovemberRejectsSqlForClockYearBeforeQueryOrCacheWrite() throws Exception {
+        MODE.set("paraphrase");
+        String admin = token("explicit-year-sentinel", "ADMIN");
+        String sentinel = fillReportStore(admin);
+        assertExportAvailable(admin, sentinel);
+        var before = businessSnapshot(admin);
+        String prompt = PROMPT + " de 2088";
+        var response = post(admin, MUTATION, Map.of("i", prompt));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("instruccionOriginal").asText()).isEqualTo(prompt);
+        assertThat(result.path("respuestaNaturalAgente").asText())
+                .isEqualTo("No se pudo completar la solicitud: No se pudo generar el reporte para el período solicitado");
+        assertThat(result.path("reporteGenerado").isNull()).isTrue();
+        assertThat(result.path("toolsMcpInvocadas").size()).isZero();
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(SQL_REQUESTS.get()).isPositive(); // Existing dispatch policy is unchanged.
+        verifyNoInteractions(reportQuery, notifications, rabbit);
+        assertExportAvailable(admin, sentinel);
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+    }
+
+    @Test void deterministicFallbackUsesExplicitNovemberInsteadOfClockYear() throws Exception {
+        doReturn(AgentProvider.Modo.RESPALDO).when(provider).modo();
+        insertIncome("2089-10-31T23:59:59", "EFECTIVO", 101);
+        insertIncome("2089-11-15T12:00:00", "EFECTIVO", 22);
+        insertIncome("2089-12-01T00:00:00", "EFECTIVO", 303);
+        String admin = token("explicit-fallback-admin", "ADMIN");
+        String prompt = PROMPT + " de 2089";
+        var before = post(admin, BUSINESS.replace("2090", "2089"), Map.of());
+        var response = post(admin, MUTATION, Map.of("i", prompt));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("instruccionOriginal").asText()).isEqualTo(prompt);
+        assertThat(result.path("respuestaNaturalAgente").asText()).startsWith(AgentProvider.ETIQUETA_RESPALDO + " Reporte generado");
+        assertThat(result.path("toolsMcpInvocadas").toString()).isEqualTo("[\"" + TOOL + "\"]");
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        var report = result.path("reporteGenerado");
+        assertThat(report.path("titulo").asText()).isEqualTo("Ingresos noviembre 2089 (2089-11-01 a 2089-11-30)");
+        assertThat(report.path("consultaSqlEjecutada").asText()).contains("'2089-11-01'", "'2089-11-30'").doesNotContain("2090");
+        assertThat(JSON.readTree(report.path("filasJson").asText())).isEqualTo(JSON.readTree("[[\"2089-11-15\",22.00]]"));
+        assertExportAvailable(admin, report.path("reporteId").asText());
+        assertThat(REQUESTS).isEmpty();
+        assertThat(post(admin, BUSINESS.replace("2090", "2089"), Map.of())).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    private void insertIncome(String timestamp, String paymentMethod, int amount) {
+        jdbc.update("INSERT INTO movimientos_caja(id, usuario_cajero_id, tipo_movimiento, categoria, metodo_pago, monto_bs, descripcion, fecha_movimiento) VALUES (?, ?, 'INGRESO', 'JWT_REPORT_YEAR', ?, ?, 'Synthetic year test', ?::timestamptz)",
+                UUID.randomUUID(), UUID.fromString("20000000-0000-0000-0000-000000000002"), paymentMethod, amount, timestamp + "-04:00");
+    }
+
     @Test void equivalentHalfOpenDateWindowReturnsBothBoundaryDaysAndKeepsPaymentFilter() throws Exception {
         MODE.set("paraphrase");
         String halfOpen = SQL.replace("<= '2090-11-30'", "< '2090-12-01' AND payment_method = 'TRANSFERENCIA'");
@@ -480,7 +572,9 @@ class AdminMonthlyReportJwtGraphQLTest {
         verifyNoInteractions(notifications, rabbit);
     }
 
-    @Test void cashierAttemptIsForbiddenEvenWhenProviderClaimsSuccessAndDenialIsAudited() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {PROMPT, YEAR_PROMPT})
+    void cashierAttemptIsForbiddenEvenWhenProviderClaimsSuccessAndDenialIsAudited(String prompt) throws Exception {
         MODE.set("callback");
         String cashier = token("cashier-" + UUID.randomUUID(), "CAJERO");
         String admin = token("sentinel-admin", "ADMIN");
@@ -488,7 +582,7 @@ class AdminMonthlyReportJwtGraphQLTest {
         assertExportAvailable(admin, sentinel);
         JsonNode beforeHistory = post(cashier, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
         var before = businessSnapshot(admin);
-        var response = post(cashier, MUTATION, Map.of("i", PROMPT));
+        var response = post(cashier, MUTATION, Map.of("i", prompt));
         assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
         assertThat(response.path("errors").toString()).contains("FORBIDDEN");
         assertThat(SUCCESS_CLAIMS.get()).as("the model attempted to claim success after the denied callback").isPositive();
@@ -501,7 +595,7 @@ class AdminMonthlyReportJwtGraphQLTest {
         JsonNode history = post(cashier, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
         assertThat(history.size()).isEqualTo(beforeHistory.size() + 1);
         JsonNode denied = history.get(0);
-        assertThat(denied.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
+        assertThat(denied.path("instruccionOriginal").asText()).isEqualTo(prompt);
         assertThat(denied.path("respuestaNaturalAgente").asText()).isEqualTo("Acción no autorizada para su rol; no se ejecutó nada.");
         assertThat(denied.path("reporteGenerado").isNull()).isTrue();
         assertThat(denied.path("accionCrudEjecutada").isNull()).isTrue();

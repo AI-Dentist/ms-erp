@@ -4,7 +4,9 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * What the tools actually executed during one agent run. A tool records itself only after it succeeded, so a tool the
@@ -15,6 +17,9 @@ import java.util.UUID;
 @Component
 public class AgentToolTrace {
     private static final ThreadLocal<Run> CURRENT = new ThreadLocal<>();
+    private static final Pattern NOVEMBER_REQUEST = Pattern.compile(
+            "genera un reporte de los ingresos del mes de noviembre(?: de ([1-9][0-9]{3}))?\\.?",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
 
     public Run begin() { return begin(null); }
 
@@ -27,8 +32,14 @@ public class AgentToolTrace {
     public void end() { CURRENT.remove(); }
 
     public static boolean esReporteNoviembre(String instruction) {
-        return instruction != null && instruction.strip().equalsIgnoreCase(
-                "genera un reporte de los ingresos del mes de noviembre");
+        return instruction != null && NOVEMBER_REQUEST.matcher(instruction.strip()).matches();
+    }
+
+    public static OptionalInt anioExplicitoReporteNoviembre(String instruction) {
+        if (instruction == null) { return OptionalInt.empty(); }
+        var match = NOVEMBER_REQUEST.matcher(instruction.strip());
+        return match.matches() && match.group(1) != null
+                ? OptionalInt.of(Integer.parseInt(match.group(1))) : OptionalInt.empty();
     }
 
     String solicitudNoviembreOriginal() {

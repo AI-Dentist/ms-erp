@@ -72,7 +72,9 @@ public class GenerarReporteDinamicoSqlService {
         }
         String solicitud = solicitudNoviembreOriginal != null ? solicitudNoviembreOriginal : solicitudCallback;
         boolean noviembre = AgentToolTrace.esReporteNoviembre(solicitud);
-        int year = LocalDate.now(clock).getYear();
+        LocalDate today = LocalDate.now(clock);
+        var explicitYear = AgentToolTrace.anioExplicitoReporteNoviembre(solicitud);
+        int year = explicitYear.orElse(today.getYear());
         LocalDate start = LocalDate.of(year, 11, 1);
         LocalDate end = LocalDate.of(year, 11, 30);
         String question = noviembre ? solicitud + " (noviembre de " + year + ", desde " + start + " hasta " + end + ", inclusive)" : solicitud;
@@ -80,9 +82,15 @@ public class GenerarReporteDinamicoSqlService {
             question += "\nConserva los filtros de negocio del siguiente argumento sin cambiar el período anterior:\n"
                     + solicitudCallback;
         }
-        String generated = provider.modo() == AgentProvider.Modo.RESPALDO
-                ? DeterministicReportTemplates.resolver(solicitud, LocalDate.now(clock))
-                : generator.generate(question);
+        String generated;
+        if (provider.modo() != AgentProvider.Modo.RESPALDO) {
+            generated = generator.generate(question);
+        } else if (explicitYear.isPresent() && solicitud.equals(solicitudCallback)) {
+            generated = "SELECT day, SUM(amount_bs) FROM report_income WHERE day >= '" + start
+                    + "' AND day <= '" + end + "' GROUP BY day ORDER BY day ASC LIMIT 100";
+        } else {
+            generated = DeterministicReportTemplates.resolver(solicitud, today);
+        }
         String sql = guard.validate(generated);
         if (noviembre && !NovemberReportPeriod.matches(sql, start, end)) {
             throw new BusinessRuleException("No se pudo generar el reporte para el período solicitado");

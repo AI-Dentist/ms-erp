@@ -10,6 +10,8 @@ Existing GraphQL names and export URLs remain supported. This extension adds rep
 
 The SQL guardrail uses a closed SELECT grammar over approved reporting views. It rejects EXEC/EXECUTE and other write or procedural statements, comments and semicolons. Missing LIMIT becomes LIMIT 500; explicit limits must be between 1 and 500. The dedicated SELECT-only reporting login, JDBC row cap and query timeout remain mandatory; see the [bounded SQL contract](report-sql-guardrail.md).
 
+For ADMIN, `genera un reporte de los ingresos del mes de noviembre` uses the configured clock year in AI mode. The exact phrase is case-insensitive and accepts an optional `de YYYY` (1000–9999) and final period, for example `Genera un reporte de los ingresos del mes de noviembre de 2026.` An explicit year overrides the clock, including in the deterministic daily-income report. In AI mode, the original instruction sets the period even when the callback paraphrases it; callback business filters are still sent to the SQL generator. The title shows November 1–30 of the resolved year. SQL must cover that exact date window (an equivalent half-open range ending before December 1 is valid), or the report is rejected.
+
 | Download | Input |
 | --- | --- |
 | GET `/api/v1/reports/export/{reporteId}/{format}` | Existing path parameters |
