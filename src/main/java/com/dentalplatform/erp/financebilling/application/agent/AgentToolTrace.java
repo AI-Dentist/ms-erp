@@ -57,6 +57,12 @@ public class AgentToolTrace {
         if (run != null) { run.crud = tool + ":" + affectedId; }
     }
 
+    // Track entry separately from success; failed callbacks never appear in the executed-tool list.
+    void reportAttempted() {
+        Run run = CURRENT.get();
+        if (run != null) { run.reportAttempted = true; }
+    }
+
     void report(UUID reportId) {
         Run run = CURRENT.get();
         if (run != null) { run.reportId = reportId; }
@@ -78,6 +84,7 @@ public class AgentToolTrace {
         private String crud;
         private boolean n8nSent;
         private UUID reportId;
+        private boolean reportAttempted;
         private NotificacionMulticanalPayload multichannel;
 
         public Run() { this(null); }
@@ -88,6 +95,7 @@ public class AgentToolTrace {
         public String crud() { return crud; }
         public boolean n8nSent() { return n8nSent; }
         public UUID reportId() { return reportId; }
+        public boolean reportAttempted() { return reportAttempted; }
         public NotificacionMulticanalPayload multichannel() { return multichannel; }
     }
 }

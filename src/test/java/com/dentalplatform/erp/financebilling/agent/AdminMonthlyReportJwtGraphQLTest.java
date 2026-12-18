@@ -5,6 +5,7 @@ import com.dentalplatform.erp.financebilling.application.port.N8nNotificationPor
 import com.dentalplatform.erp.financebilling.application.port.ReportQueryPort;
 import com.dentalplatform.erp.financebilling.domain.report.ReportResult;
 import com.dentalplatform.erp.financebilling.domain.report.SqlReadOnlyGuardrail;
+import com.dentalplatform.erp.shared.domain.exception.BusinessRuleException;
 import com.dentalplatform.erp.support.EmbeddedPostgresSupport;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -53,6 +54,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
@@ -418,13 +420,13 @@ class AdminMonthlyReportJwtGraphQLTest {
         var result = response.path("data").path("ejecutarAgenteErp");
         assertThat(result.path("instruccionOriginal").asText()).isEqualTo(prompt);
         assertThat(result.path("respuestaNaturalAgente").asText())
-                .isEqualTo("No se pudo completar la solicitud: No se pudo generar el reporte para el período solicitado");
+                .isEqualTo("No se pudo completar la solicitud: No se pudo generar el reporte solicitado");
         assertThat(result.path("reporteGenerado").isNull()).isTrue();
         assertThat(result.path("toolsMcpInvocadas").size()).isZero();
         assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
         assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
         assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
-        assertThat(SQL_REQUESTS.get()).isPositive(); // Existing dispatch policy is unchanged.
+        assertThat(SQL_REQUESTS.get()).isEqualTo(1);
         verifyNoInteractions(reportQuery, notifications, rabbit);
         assertExportAvailable(admin, sentinel);
         assertThat(businessSnapshot(admin)).isEqualTo(before);
@@ -532,10 +534,10 @@ class AdminMonthlyReportJwtGraphQLTest {
         assertThat(response.has("errors")).as(response.toString()).isFalse();
         JsonNode result = response.path("data").path("ejecutarAgenteErp");
         assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
-        assertThat(SQL_REQUESTS.get()).isPositive();
+        assertThat(SQL_REQUESTS.get()).isEqualTo(1);
         assertThat(result.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
         assertThat(result.path("respuestaNaturalAgente").asText())
-                .isEqualTo("No se pudo completar la solicitud: No se pudo generar el reporte para el período solicitado");
+                .isEqualTo("No se pudo completar la solicitud: No se pudo generar el reporte solicitado");
         assertThat(result.path("reporteGenerado").isNull()).isTrue();
         assertThat(result.path("toolsMcpInvocadas").toString()).doesNotContain(TOOL);
         assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
@@ -544,16 +546,61 @@ class AdminMonthlyReportJwtGraphQLTest {
         assertExportAvailable(admin, sentinel);
         assertThat(businessSnapshot(admin)).isEqualTo(before);
         verifyNoInteractions(notifications, rabbit);
-        JsonNode history = post(admin, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
-        JsonNode recorded = null;
-        for (JsonNode entry : history) {
-            if (entry.path("interaccionId").asText().equals(result.path("interaccionId").asText())) recorded = entry;
-        }
-        assertThat(recorded).isNotNull();
+        JsonNode recorded = historyEntry(admin, result);
         assertThat(recorded.path("instruccionOriginal").asText()).isEqualTo(PROMPT);
         assertThat(recorded.path("respuestaNaturalAgente").asText()).isEqualTo(result.path("respuestaNaturalAgente").asText());
         assertThat(recorded.path("reporteGenerado").isNull()).isTrue();
         assertThat(recorded.path("toolsMcpInvocadas").toString()).doesNotContain(TOOL);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {PROMPT, YEAR_PROMPT})
+    void failedNovemberQueryIsNotRetriedOrReportedAsSuccess(String prompt) throws Exception {
+        MODE.set("callback");
+        if (YEAR_PROMPT.equals(prompt)) {
+            GENERATED_SQL.set(SQL.replace("2090", "2088"));
+        }
+        // A second execution would succeed, making an unintended retry visible in the response and cache.
+        doThrow(new BusinessRuleException("Synthetic SELECT failed"))
+                .doAnswer(invocation -> guardedQuery(invocation.getArgument(0)))
+                .when(reportQuery).execute(any());
+        String admin = token("query-failure-admin", "ADMIN");
+        String sentinel = fillReportStore(admin);
+        assertExportAvailable(admin, sentinel);
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", prompt));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertSoftly(softly -> {
+            softly.assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+            softly.assertThat(SUCCESS_CLAIMS.get()).as("the model claimed success after the failure").isEqualTo(1);
+            softly.assertThat(SQL_REQUESTS.get()).as("SQL generation attempts").isEqualTo(1);
+            softly.assertThat(result.path("instruccionOriginal").asText()).isEqualTo(prompt);
+            softly.assertThat(result.path("respuestaNaturalAgente").asText())
+                    .isEqualTo("No se pudo completar la solicitud: No se pudo generar el reporte solicitado");
+            softly.assertThat(result.path("reporteGenerado").isNull()).isTrue();
+            softly.assertThat(result.path("toolsMcpInvocadas").size()).isZero();
+            softly.assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+            softly.assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        });
+        verify(reportQuery).execute(GENERATED_SQL.get() + " LIMIT 500");
+        verifyNoMoreInteractions(reportQuery);
+        assertExportAvailable(admin, sentinel);
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+        var recorded = historyEntry(admin, result);
+        assertThat(recorded.path("respuestaNaturalAgente")).isEqualTo(result.path("respuestaNaturalAgente"));
+        assertThat(recorded.path("reporteGenerado").isNull()).isTrue();
+        assertThat(recorded.path("toolsMcpInvocadas").size()).isZero();
+    }
+
+    private JsonNode historyEntry(String admin, JsonNode result) throws Exception {
+        var history = post(admin, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
+        var id = result.path("interaccionId");
+        for (JsonNode entry : history) {
+            if (entry.path("interaccionId").equals(id)) { return entry; }
+        }
+        throw new AssertionError("Interaction not found in history: " + id);
     }
 
     @Test void unrelatedInstructionKeepsModelResponseWithoutReportDispatch() throws Exception {

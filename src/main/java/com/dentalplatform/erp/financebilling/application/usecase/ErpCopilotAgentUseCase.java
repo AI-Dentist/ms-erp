@@ -118,10 +118,13 @@ public class ErpCopilotAgentUseCase {
         try {
             answer = modoAutonomoMonitoreo ? autonomo(instruccion, mode) : mode == AgentProvider.Modo.IA
                     ? modelo(instruccion) : planner.planificar(instruccion);
-            // Only this explicit report request has a server-side dispatch fallback. Never retry a denial:
+            // Only this explicit report request has a dispatch fallback, and only if no report was attempted.
             // AccessDeniedException leaves modelo before this point and remains auditable below.
             if (!modoAutonomoMonitoreo && mode == AgentProvider.Modo.IA
                     && AgentToolTrace.esReporteNoviembre(instruccion) && run.reportId() == null) {
+                if (run.reportAttempted()) {
+                    throw new BusinessRuleException("No se pudo generar el reporte solicitado");
+                }
                 var report = tools.generarReporteDinamicoSqlTool(instruccion);
                 answer = "Reporte generado: " + report.urlDescargaPdf();
             }
