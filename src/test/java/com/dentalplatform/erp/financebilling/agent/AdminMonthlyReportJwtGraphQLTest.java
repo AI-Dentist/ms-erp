@@ -400,10 +400,38 @@ class AdminMonthlyReportJwtGraphQLTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void paraphrasedCallbackCannotStoreOrClaimWrongPeriod(boolean narrowed) throws Exception {
+    @ValueSource(strings = {"2090-10-31", "2090-12-01"})
+    void exclusionOutsideNovemberKeepsAllNovemberRows(String excludedDay) throws Exception {
+        MODE.set("callback");
+        String category = "JWT_REPORT_" + UUID.randomUUID().toString().replace("-", "");
+        for (String day : List.of("2090-10-31", "2090-11-01", "2090-11-15", "2090-11-30", "2090-12-01")) {
+            jdbc.update("INSERT INTO movimientos_caja(id, usuario_cajero_id, tipo_movimiento, categoria, metodo_pago, monto_bs, descripcion, fecha_movimiento) VALUES (?, ?, 'INGRESO', ?, 'EFECTIVO', 22, 'Synthetic exclusion test', ?::timestamptz)",
+                    UUID.randomUUID(), UUID.fromString("20000000-0000-0000-0000-000000000002"), category, day + "T12:00:00-04:00");
+        }
+        String sql = SQL.replace(" ORDER BY", " AND day <> '" + excludedDay + "' AND category = '" + category + "' ORDER BY");
+        GENERATED_SQL.set(sql);
+        String admin = token("outside-exclusion-admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", PROMPT));
+        assertReport(response);
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo("Reporte generado correctamente.");
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        var report = result.path("reporteGenerado");
+        assertThat(report.path("consultaSqlEjecutada").asText()).isEqualTo(sql + " LIMIT 500");
+        var dates = new ArrayList<String>();
+        JSON.readTree(report.path("filasJson").asText()).forEach(row -> dates.add(row.get(0).asText()));
+        assertThat(dates).containsExactly("2090-11-01", "2090-11-15", "2090-11-30");
+        verify(reportQuery).execute(sql + " LIMIT 500");
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "day >= '2090-11-15'", "day <> '2090-11-01'", "day <> '2090-11-15'", "day <> '2090-11-30'"})
+    void paraphrasedCallbackCannotStoreOrClaimWrongPeriod(String additionalCondition) throws Exception {
         MODE.set("paraphrase");
-        GENERATED_SQL.set(narrowed ? SQL.replace(" ORDER BY", " AND day >= '2090-11-15' ORDER BY") : BROAD_SQL);
+        GENERATED_SQL.set(additionalCondition.isEmpty() ? BROAD_SQL : SQL.replace(" ORDER BY", " AND " + additionalCondition + " ORDER BY"));
         String admin = token("paraphrase-sentinel", "ADMIN");
         String sentinel = fillReportStore(admin);
         assertExportAvailable(admin, sentinel);

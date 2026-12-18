@@ -50,6 +50,10 @@ final class NovemberReportPeriod {
                     LocalDate bound = operator.equals("<") ? date.minusDays(1) : date;
                     if (upper == null || bound.isBefore(upper)) { upper = bound; }
                 }
+                case "<>" -> {
+                    // This exclusion is redundant only if it cannot remove a requested day.
+                    if (!date.isBefore(firstDay) && !date.isAfter(lastDay)) { return false; }
+                }
                 default -> { return false; }
             }
         } while (condition.group(4) != null);
