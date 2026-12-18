@@ -24,13 +24,18 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import tools.jackson.databind.JsonNode;
 
+import java.net.URI;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.sql.Connection;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static com.dentalplatform.erp.localprofile.LocalProfileHttpSupport.HTTP;
 import static com.dentalplatform.erp.localprofile.LocalProfileHttpSupport.JSON;
 import static com.dentalplatform.erp.localprofile.LocalProfileHttpSupport.graphql;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -155,14 +160,15 @@ class PatientSelfServiceGraphQLTest {
         assertSelf(a, tokenA, 100);
         assertSelf(b, tokenB, 200);
         // Identical issuer/subject/roles but changed patient claim must never replay another patient's data.
-        String key = "patient-claim-" + UUID.randomUUID();
-        for (var scoped : List.of(Map.entry(tokenA, a.patient()), Map.entry(tokenB, b.patient()))) {
-            var http = graphql(port, QUERIES.getFirst(),
-                    Map.of("Authorization", "Bearer " + scoped.getKey(), "Idempotency-Key", key));
-            assertThat(http.statusCode()).isEqualTo(200);
-            assertThat(http.headers().firstValue("Idempotency-Replayed")).isEmpty();
-            assertThat(JSON.readTree(http.body()).at("/data/miPerfilPaciente/id").asText())
-                    .isEqualTo(scoped.getValue());
+        var subjects = List.of(Map.entry(tokenA, a.patient()), Map.entry(tokenB, b.patient()));
+        String directKey = "patient-claim-" + UUID.randomUUID();
+        String selectedKey = "patient-claim-" + UUID.randomUUID();
+        for (var scoped : subjects) {
+            var direct = graphql(port, QUERIES.getFirst(),
+                    Map.of("Authorization", "Bearer " + scoped.getKey(), "Idempotency-Key", directKey));
+            assertPrivateProfile(direct, "miPerfilPaciente", scoped.getValue());
+            var selected = selectedProfile(scoped.getKey(), selectedKey);
+            assertPrivateProfile(selected, "profile", scoped.getValue());
         }
 
         for (String query : QUERIES) {
@@ -189,6 +195,37 @@ class PatientSelfServiceGraphQLTest {
         assertSelf(b, tokenB, 200);
         assertThat(success("{ obtenerPacientePorId(id: \"" + b.patient() + "\") { activo } }", admin)
                 .path("obtenerPacientePorId").path("activo").asBoolean()).isTrue();
+    }
+
+    private HttpResponse<String> selectedProfile(String token, String key) throws Exception {
+        String document = """
+                query Unselected { __typename }
+                query Selected { ...Outer }
+                fragment Outer on Query { ... on Query { ...Inner } }
+                fragment Inner on Query { profile: miPerfilPaciente { id } }
+                """;
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/graphql"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + token)
+                .header("Idempotency-Key", key)
+                .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(
+                        Map.of("query", document, "operationName", "Selected"))))
+                .build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static void assertPrivateProfile(HttpResponse<String> http, String field, String patient) {
+        assertThat(http.statusCode()).isEqualTo(200);
+        assertThat(http.headers().allValues("Cache-Control").stream()
+                .flatMap(value -> java.util.Arrays.stream(value.split(",")))
+                .map(String::trim))
+                .contains("no-store");
+        assertThat(http.headers().firstValue("X-ERP-No-Replay")).hasValue("true");
+        assertThat(http.headers().firstValue("Idempotency-Replayed")).isEmpty();
+        var body = JSON.readTree(http.body());
+        assertThat(body.has("errors")).isFalse();
+        assertThat(body.at("/data/" + field + "/id").asText()).isEqualTo(patient);
     }
 
     @Test
