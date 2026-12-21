@@ -89,6 +89,37 @@ class IdempotencyFilterTest {
     }
 
     @Test
+    void completionMarkerStoresFixedConflictInsteadOfBodyAndNeverReleasesKey() throws Exception {
+        MockHttpServletResponse first = run(post("done", BODY), (req, res) -> {
+            executions.incrementAndGet();
+            ((HttpServletResponse) res).setHeader(IdempotencyFilter.COMPLETE_CONFLICT_HEADER, "true");
+            res.getWriter().write("{\"data\":{\"secret\":\"pw\"}}");
+        });
+        assertThat(first.getStatus()).isEqualTo(200);
+        assertThat(first.getContentAsString()).isEqualTo("{\"data\":{\"secret\":\"pw\"}}");
+        for (int i = 0; i < 2; i++) {
+            MockHttpServletResponse replay = run(post("done", BODY), okChain("must not execute"));
+            assertThat(replay.getStatus()).isEqualTo(409);
+            assertThat(replay.getContentAsString()).isEqualTo("{\"error\":\"La cuenta ya fue creada\"}");
+            assertThat(replay.getHeader(IdempotencyFilter.REPLAYED_HEADER)).isEqualTo("true");
+        }
+        MockHttpServletResponse other = run(post("done", "{\"query\":\"other\"}"), okChain("must not execute"));
+        assertThat(other.getStatus()).isEqualTo(422);
+        assertThat(executions).hasValue(1);
+        assertThat(store.size()).isEqualTo(1);
+    }
+
+    @Test
+    void completionMarkerOnFailedResponseReleasesKey() throws Exception {
+        run(post("bad", BODY), (req, res) -> {
+            executions.incrementAndGet();
+            ((HttpServletResponse) res).setHeader(IdempotencyFilter.COMPLETE_CONFLICT_HEADER, "true");
+            res.getWriter().write("{\"errors\":[{}]}");
+        });
+        assertThat(store.size()).isZero();
+    }
+
+    @Test
     void rejectsKeyReusedWithDifferentPayload() throws Exception {
         run(post("k-1", BODY), okChain("{\"data\":{}}"));
 

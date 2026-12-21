@@ -7,9 +7,11 @@ The username is the patient's CI/NIT exactly. A missing CI is `BAD_REQUEST`; an 
 ## Credential handling
 
 The temporary password is never written to the local user password hash, audit details or logs.
-The HTTP response is `Cache-Control: no-store`; idempotency handling releases the request key
-instead of retaining or replaying the credential. Aliases and fragments do not change this policy.
-Ordinary non-sensitive operations retain their existing idempotent replay behavior.
+The HTTP response is `Cache-Control: no-store`. The server marks the successful provisioning response with the response header `X-ERP-Account-Created: true`; the idempotency filter then keeps the `Idempotency-Key` claimed and stores only a fixed completion record, never the response, password or account data. Aliases and fragments do not change this policy. Request headers cannot set either marker.
+
+Replaying the same `Idempotency-Key` with the same request returns HTTP 409 with the fixed body `{"error":"La cuenta ya fue creada"}` and `Idempotency-Replayed: true`, without calling Keycloak or writing data. Reusing the key for a different patient or operation returns HTTP 422 (`La Idempotency-Key ya fue usada con una solicitud diferente`) and also does nothing. A failed provisioning (GraphQL errors) releases the key so it can be retried. A lost password is not recoverable by replay; password regeneration is a separate feature.
+
+Patient reads (`miPerfilPaciente`, `misCuotas`, `misPagos`) use the separate `X-ERP-No-Replay: true` marker: the key is released and nothing is stored. Ordinary non-sensitive operations retain their existing idempotent replay behavior.
 
 ## Identity provider configuration
 

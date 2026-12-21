@@ -24,25 +24,30 @@ import java.util.Set;
 /** One-time credentials and claim-scoped patient data must not enter HTTP replay storage. */
 @Component
 public class PatientCredentialResponseInterceptor implements WebGraphQlInterceptor {
-    private static final Set<String> SENSITIVE_FIELDS = Set.of(
-            "crearCuentaPaciente", "miPerfilPaciente", "misCuotas", "misPagos");
+    private static final String PROVISIONING_FIELD = "crearCuentaPaciente";
+    private static final Set<String> READ_FIELDS = Set.of("miPerfilPaciente", "misCuotas", "misPagos");
+
+    private enum Kind { NONE, READ, PROVISIONING }
 
     @Override
     public Mono<WebGraphQlResponse> intercept(WebGraphQlRequest request, Chain chain) {
-        if (!sensitive(request)) return chain.next(request);
+        Kind kind = classify(request);
+        if (kind == Kind.NONE) return chain.next(request);
         return chain.next(request).map(response -> {
             response.getResponseHeaders().setCacheControl("no-store");
-            response.getResponseHeaders().set(IdempotencyFilter.NO_REPLAY_HEADER, "true");
+            // Provisioning keeps its key with a fixed 409 record; patient reads are released, never stored.
+            response.getResponseHeaders().set(kind == Kind.PROVISIONING
+                    ? IdempotencyFilter.COMPLETE_CONFLICT_HEADER : IdempotencyFilter.NO_REPLAY_HEADER, "true");
             return response;
         });
     }
 
-    private static boolean sensitive(WebGraphQlRequest request) {
+    private static Kind classify(WebGraphQlRequest request) {
         Document document;
         try {
             document = new Parser().parseDocument(request.getDocument());
         } catch (InvalidSyntaxException invalid) {
-            return false; // The GraphQL handler owns parse errors.
+            return Kind.NONE; // The GraphQL handler owns parse errors.
         }
 
         String operationName = request.getOperationName();
@@ -56,12 +61,13 @@ public class PatientCredentialResponseInterceptor implements WebGraphQlIntercept
         } else {
             selected = document.getOperationDefinition(operationName).orElse(null);
         }
-        if (selected == null) return false;
+        if (selected == null) return Kind.NONE;
 
         var fragments = new HashMap<String, FragmentDefinition>();
         for (var fragment : document.getDefinitionsOfType(FragmentDefinition.class)) {
             fragments.put(fragment.getName(), fragment);
         }
+        Kind found = Kind.NONE;
         var pending = new ArrayDeque<SelectionSet>();
         var visitedFragments = new HashSet<String>();
         pending.add(selected.getSelectionSet());
@@ -69,7 +75,9 @@ public class PatientCredentialResponseInterceptor implements WebGraphQlIntercept
             for (var selection : pending.remove().getSelections()) {
                 SelectionSet children = null;
                 if (selection instanceof Field field) {
-                    if (SENSITIVE_FIELDS.contains(field.getName())) return true; // Not the response alias.
+                    // Field name, not the response alias.
+                    if (PROVISIONING_FIELD.equals(field.getName())) return Kind.PROVISIONING;
+                    if (READ_FIELDS.contains(field.getName())) found = Kind.READ;
                     children = field.getSelectionSet();
                 } else if (selection instanceof InlineFragment inline) {
                     children = inline.getSelectionSet();
@@ -80,6 +88,6 @@ public class PatientCredentialResponseInterceptor implements WebGraphQlIntercept
                 if (children != null) pending.add(children);
             }
         }
-        return false;
+        return found;
     }
 }

@@ -39,6 +39,12 @@ public class IdempotencyFilter extends OncePerRequestFilter {
     public static final String REPLAYED_HEADER = "Idempotency-Replayed";
     /** Server-produced marker for one-time responses, independent of default HTTP cache-control headers. */
     public static final String NO_REPLAY_HEADER = "X-ERP-No-Replay";
+    /**
+     * Server-produced marker: the successful response is delivered once, but the key is kept and stores
+     * only a fixed, non-secret 409 completion record instead of the response.
+     */
+    public static final String COMPLETE_CONFLICT_HEADER = "X-ERP-Account-Created";
+    static final String COMPLETED_CONFLICT_BODY = "{\"error\":\"La cuenta ya fue creada\"}";
     static final int MAX_KEY_LENGTH = 100;
     private static final String PENDING_KEY_ATTRIBUTE = IdempotencyFilter.class.getName() + ".PENDING_KEY";
 
@@ -165,8 +171,12 @@ public class IdempotencyFilter extends OncePerRequestFilter {
         try {
             if (pending.settled.compareAndSet(false, true)) {
                 String body = new String(wrapper.getContentAsByteArray(), StandardCharsets.UTF_8);
-                if (isSuccessful(wrapper.getStatus(), body)
-                        && !"true".equals(wrapper.getHeader(NO_REPLAY_HEADER))) {
+                boolean successful = isSuccessful(wrapper.getStatus(), body);
+                if (successful && "true".equals(wrapper.getHeader(COMPLETE_CONFLICT_HEADER))) {
+                    // The credential is delivered once; the key stays claimed with a fixed non-secret record.
+                    store.complete(pending.key, new StoredResponse(HttpServletResponse.SC_CONFLICT,
+                            "application/json;charset=UTF-8", COMPLETED_CONFLICT_BODY));
+                } else if (successful && !"true".equals(wrapper.getHeader(NO_REPLAY_HEADER))) {
                     store.complete(pending.key, new StoredResponse(wrapper.getStatus(), wrapper.getContentType(), body));
                 } else {
                     store.release(pending.key);

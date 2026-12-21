@@ -135,48 +135,120 @@ class PatientAccountGraphQLTest extends IntegrationTestBase {
         createdId = null;
     }
 
+    private static final String FIXED_409 = "{\"error\":\"La cuenta ya fue creada\"}";
+
+    private org.springframework.test.web.servlet.MockMvc mvc() {
+        return org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup(web)
+                .apply(org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity())
+                .addFilter(idempotency.getFilter(), "/graphql").build();
+    }
+
+    private int accountRows() {
+        return jdbc.queryForObject("SELECT count(*) FROM usuarios WHERE paciente_id IS NOT NULL", Integer.class);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "mutation($id:ID!){ once:crearCuentaPaciente(pacienteId:$id){ passwordTemporal } }",
             "mutation($id:ID!){ ...Secret } fragment Secret on Mutation { once:crearCuentaPaciente(pacienteId:$id){ passwordTemporal } }"
     })
-    void oneTimeCredentialIsNeverCachedOrReplayed(String query) throws Exception {
+    void replayOfSameKeyAndPatientReturnsFixedConflictWithoutCredential(String query) throws Exception {
         Patient patient = patient();
-        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup(web)
-                .apply(org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity())
-                .addFilter(idempotency.getFilter(), "/graphql").build();
+        var mvc = mvc();
         String key = "patient-once-" + UUID.randomUUID();
         String body = JSON.writeValueAsString(Map.of("query", query, "variables", Map.of("id", patient.id())));
-        var first = http(mvc, key, body);
+        var first = http(mvc, key, body, 200);
         assertThat(first.getHeader("Cache-Control")).contains("no-store");
         assertThat(first.getHeader("Idempotency-Replayed")).isNull();
         JsonNode created = JSON.readTree(first.getContentAsString());
         assertThat(created.has("errors")).isFalse();
-        assertThat(created.at("/data/once/passwordTemporal").asText()).isNotBlank();
-        var second = http(mvc, key, body);
-        assertThat(second.getHeader("Idempotency-Replayed")).isNull();
-        JsonNode repeated = JSON.readTree(second.getContentAsString());
-        assertThat(repeated.at("/errors/0/extensions/classification").asText()).isEqualTo("CONFLICT");
-        assertThat(repeated.path("data").isNull()).isTrue();
+        String password = created.at("/data/once/passwordTemporal").asText();
+        assertThat(password).isNotBlank();
+        int rows = accountRows();
+        List<String> keycloakCalls = List.copyOf(calls);
+
+        for (int i = 0; i < 2; i++) {
+            var replay = http(mvc, key, body, 409);
+            assertThat(replay.getHeader("Idempotency-Replayed")).isEqualTo("true");
+            assertThat(replay.getContentAsString()).isEqualTo(FIXED_409);
+            assertThat(replay.getContentAsString()).doesNotContain(password);
+        }
         assertThat(creations).hasSize(1);
-        // A different operation can claim this same key, proving no credential response was retained.
-        String safe = JSON.writeValueAsString(Map.of("query", "{ listarRoles { codigo } }"));
-        var safeFirst = http(mvc, key, safe);
-        assertThat(JSON.readTree(safeFirst.getContentAsString()).has("errors")).isFalse();
-        var safeReplay = http(mvc, key, safe);
-        assertThat(safeReplay.getHeader("Idempotency-Replayed")).isEqualTo("true");
-        assertThat(safeReplay.getContentAsString()).isEqualTo(safeFirst.getContentAsString());
+        assertThat(calls).isEqualTo(keycloakCalls);
+        assertThat(accountRows()).isEqualTo(rows);
+    }
+
+    @Test
+    void sameKeyForDifferentPatientIsRejectedWithoutKeycloakOrWrites() throws Exception {
+        Patient first = patient();
+        Patient other = patient();
+        var mvc = mvc();
+        String key = "patient-key-" + UUID.randomUUID();
+        String query = "mutation($id:ID!){ crearCuentaPaciente(pacienteId:$id){ passwordTemporal } }";
+        http(mvc, key, JSON.writeValueAsString(Map.of("query", query, "variables", Map.of("id", first.id()))), 200);
+        int rows = accountRows();
+        List<String> keycloakCalls = List.copyOf(calls);
+        List<Object> beforeUsers = asRole("ADMIN", this::users);
+        List<Object> beforeAudits = asRole("ADMIN", this::audits);
+
+        var rejected = http(mvc, key, JSON.writeValueAsString(Map.of("query", query, "variables", Map.of("id", other.id()))), 422);
+        assertThat(rejected.getContentAsString())
+                .isEqualTo("{\"error\":\"La Idempotency-Key ya fue usada con una solicitud diferente\"}");
+        assertThat(rejected.getContentAsString()).doesNotContain("passwordTemporal");
+        assertThat(creations).hasSize(1);
+        assertThat(calls).isEqualTo(keycloakCalls);
+        assertThat(accountRows()).isEqualTo(rows);
+        assertThat(asRole("ADMIN", this::users)).isEqualTo(beforeUsers);
+        assertThat(asRole("ADMIN", this::audits)).isEqualTo(beforeAudits);
+    }
+
+    @Test
+    void requestSideMarkerHeadersCannotChangeProvisioningCompletion() throws Exception {
+        Patient patient = patient();
+        var mvc = mvc();
+        String key = "patient-hdr-" + UUID.randomUUID();
+        String body = JSON.writeValueAsString(Map.of("query", CREATE, "variables", Map.of("id", patient.id())));
+        for (String header : List.of("X-ERP-No-Replay", "X-ERP-Account-Created")) {
+            var result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/graphql")
+                    .contentType("application/json").accept("application/json").header("Idempotency-Key", key + header)
+                    .header(header, "true")
+                    .content(JSON.writeValueAsString(Map.of("query", "{ listarRoles { codigo } }")))).andReturn();
+            if (result.getRequest().isAsyncStarted()) {
+                result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(result)).andReturn();
+            }
+            var again = http(mvc, key + header, JSON.writeValueAsString(Map.of("query", "{ listarRoles { codigo } }")), 200);
+            assertThat(again.getHeader("Idempotency-Replayed")).isEqualTo("true");
+        }
+        http(mvc, key, body, 200);
+        assertThat(http(mvc, key, body, 409).getContentAsString()).isEqualTo(FIXED_409);
+        assertThat(creations).hasSize(1);
+    }
+
+    @Test
+    void failedProvisioningKeepsKeyRetryableAndThenCompletes() throws Exception {
+        Patient patient = patient();
+        var mvc = mvc();
+        String key = "patient-retry-" + UUID.randomUUID();
+        String body = JSON.writeValueAsString(Map.of("query", CREATE, "variables", Map.of("id", patient.id())));
+        failCreate = true;
+        var failed = http(mvc, key, body, 200);
+        assertThat(JSON.readTree(failed.getContentAsString()).has("errors")).isTrue();
+        failCreate = false;
+        var retry = http(mvc, key, body, 200);
+        assertThat(retry.getHeader("Idempotency-Replayed")).isNull();
+        assertThat(JSON.readTree(retry.getContentAsString()).at("/data/crearCuentaPaciente/passwordTemporal").asText()).isNotBlank();
+        assertThat(http(mvc, key, body, 409).getContentAsString()).isEqualTo(FIXED_409);
     }
 
     private org.springframework.mock.web.MockHttpServletResponse http(
-            org.springframework.test.web.servlet.MockMvc mvc, String key, String body) throws Exception {
+            org.springframework.test.web.servlet.MockMvc mvc, String key, String body, int status) throws Exception {
         var result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/graphql")
                 .contentType("application/json").accept("application/json").header("Idempotency-Key", key)
                 .content(body)).andReturn();
         if (result.getRequest().isAsyncStarted()) {
             result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch(result)).andReturn();
         }
-        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+        assertThat(result.getResponse().getStatus()).isEqualTo(status);
         return result.getResponse();
     }
 
