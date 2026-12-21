@@ -156,9 +156,12 @@ class SupervisorFinanceEvidenceTest {
     private static JdbcTemplate isolatedSchema() {
         String url = EmbeddedPostgresSupport.jdbcUrl("postgres");
         String schema = "supervisor_" + UUID.randomUUID().toString().replace("-", "");
-        new JdbcTemplate(new DriverManagerDataSource(url)).execute("CREATE SCHEMA " + schema);
+        var admin = new JdbcTemplate(new DriverManagerDataSource(url));
+        // pgcrypto is database-wide; keep it in public so test-class order cannot hide gen_salt.
+        admin.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public");
+        admin.execute("CREATE SCHEMA " + schema);
         return new JdbcTemplate(new DriverManagerDataSource(url + (url.contains("?") ? "&" : "?")
-                + "currentSchema=" + schema + "&options=-c%20timezone%3DPacific%2FAuckland"));
+                + "currentSchema=" + schema + ",public&options=-c%20timezone%3DPacific%2FAuckland"));
     }
 
     private UUID order(String state) {

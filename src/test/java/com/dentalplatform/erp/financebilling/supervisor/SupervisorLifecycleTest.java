@@ -48,12 +48,18 @@ class SupervisorLifecycleTest {
     static void upgradeFromV17() {
         String url = EmbeddedPostgresSupport.jdbcUrl("postgres");
         String schema = "lifecycle_" + UUID.randomUUID().toString().replace("-", "");
-        new JdbcTemplate(new DriverManagerDataSource(url)).execute("CREATE SCHEMA " + schema);
-        var dataSource = new DriverManagerDataSource(url + "&currentSchema=" + schema);
+        var admin = new JdbcTemplate(new DriverManagerDataSource(url));
+        // pgcrypto is database-wide; keep it in public so test-class order cannot hide gen_salt.
+        admin.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public");
+        admin.execute("CREATE SCHEMA " + schema);
+        var dataSource = new DriverManagerDataSource(url + "&currentSchema=" + schema + ",public");
         Flyway.configure().dataSource(dataSource).schemas(schema).target("17").load().migrate();
-        var flyway = Flyway.configure().dataSource(dataSource).schemas(schema).load();
+        // Pin the V17 -> V17.1 step itself; later supervisor migrations (V17.2) are applied afterwards.
+        var flyway = Flyway.configure().dataSource(dataSource).schemas(schema).target("17.1").load();
         var applied = flyway.migrate();
         assertThat(applied.migrations).extracting(m -> m.version).containsExactly("17.1");
+        flyway = Flyway.configure().dataSource(dataSource).schemas(schema).load();
+        flyway.migrate();
         assertThat(flyway.info().current().getVersion()).isLessThan(MigrationVersion.fromVersion("18"));
         flyway.validate();
         jdbc = new JdbcTemplate(dataSource);
@@ -70,6 +76,11 @@ class SupervisorLifecycleTest {
         jdbc.update("UPDATE usuarios SET activo = true, keycloak_id = ? WHERE id = ?", OWNER, ownerId);
         clock = mock(Clock.class);
         when(clock.instant()).thenReturn(START);
+        startContextWithoutReset();
+        jwt(ISSUER, OWNER, "owner", "ROLE_ADMIN");
+    }
+
+    private void startContextWithoutReset() {
         context = new AnnotationConfigApplicationContext();
         TestPropertySourceUtils.addInlinedPropertiesToEnvironment(context,
                 "spring.security.oauth2.resourceserver.jwt.issuer-uri=" + ISSUER);
@@ -80,7 +91,6 @@ class SupervisorLifecycleTest {
         context.registerBean(PlatformTransactionManager.class, () -> new DataSourceTransactionManager(jdbc.getDataSource()));
         context.refresh();
         lifecycle = context.getBean(SupervisorScheduleLifecycle.class);
-        jwt(ISSUER, OWNER, "owner", "ROLE_ADMIN");
     }
 
     @AfterEach
@@ -174,6 +184,30 @@ class SupervisorLifecycleTest {
         jwt(ISSUER, "replacement-subject", "owner", "ROLE_ADMIN");
         assertMissing(original.id());
         assertThat(count()).isEqualTo(1);
+    }
+
+    @Test
+    void persistedOwnerCannotResumeAfterLocalRoleRevocation() {
+        var added = lifecycle.create(REQUEST);
+        var paused = lifecycle.pause(added.id());
+        closeContext();
+        startContextWithoutReset();
+        jwt(ISSUER, OWNER, "unrelated", "ROLE_ADMIN");
+        assertThat(lifecycle.read(added.id())).isEqualTo(paused);
+        var binding = new SupervisorSchedule.OwnerBinding(ownerId, ISSUER, OWNER);
+        assertThat(revalidate(binding)).isTrue();
+        try {
+            jdbc.update("UPDATE usuarios SET rol_id = (SELECT id FROM roles WHERE codigo = 'CAJERO') WHERE id = ?", ownerId);
+            var before = jdbc.queryForObject("SELECT md5(row_to_json(s)::text) FROM supervisor_schedules s WHERE id = ?", String.class, added.id());
+            assertThat(revalidate(binding)).isFalse();
+            assertThatThrownBy(() -> lifecycle.resume(added.id())).isInstanceOf(AccessDeniedException.class)
+                    .hasMessage("El monitoreo requiere una identidad JWT vinculada a un administrador activo");
+            assertThat(jdbc.queryForObject("SELECT md5(row_to_json(s)::text) FROM supervisor_schedules s WHERE id = ?", String.class, added.id()))
+                    .isEqualTo(before);
+        } finally {
+            jdbc.update("UPDATE usuarios SET rol_id = (SELECT id FROM roles WHERE codigo = 'ADMIN') WHERE id = ?", ownerId);
+        }
+        assertThat(lifecycle.cancel(added.id()).nextRunAt()).isNull();
     }
 
     private void assertDuplicate(String instruction, SupervisorScheduleLifecycle.View existing) {
