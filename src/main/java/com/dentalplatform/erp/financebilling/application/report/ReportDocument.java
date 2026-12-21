@@ -19,7 +19,7 @@ public record ReportDocument(String pregunta, ZonedDateTime generadoEn, ReportRe
 
     public static ReportDocument desde(ReportStore.Entry entry) {
         return new ReportDocument(entry.response().preguntaOriginal(), entry.createdAt().atZone(ZONE), entry.result(),
-                columnasMonto(entry.response().consultaSqlEjecutada(), entry.result().columns()));
+                entry.moneyColumns().orElseGet(() -> columnasMonto(entry.response().consultaSqlEjecutada(), entry.result().columns())));
     }
 
     /**

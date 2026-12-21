@@ -7,6 +7,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /** Process-local FIFO, 64 reports total, ten-minute absolute TTL. Reads never extend the TTL. */
@@ -17,11 +18,16 @@ public class ReportStore {
 
     public ReportStore(Clock clock) { this.clock = clock; }
 
-    public synchronized void put(String owner, ReportResponse response, ReportResult result) {
+    public void put(String owner, ReportResponse response, ReportResult result) {
+        put(owner, response, result, Optional.empty());
+    }
+
+    synchronized void put(String owner, ReportResponse response, ReportResult result, Optional<Set<Integer>> moneyColumns) {
         purge();
         if (entries.size() >= 64) { entries.remove(entries.keySet().iterator().next()); }
         Instant now = clock.instant();
-        entries.put(response.reporteId(), new Entry(owner, now.plusSeconds(600), now, response, result));
+        entries.put(response.reporteId(), new Entry(owner, now.plusSeconds(600), now, response, result,
+                moneyColumns.map(Set::copyOf)));
     }
 
     public synchronized Optional<Entry> find(String owner, UUID id) {
@@ -36,5 +42,5 @@ public class ReportStore {
     }
 
     public record Entry(String owner, Instant expiresAt, Instant createdAt, ReportResponse response,
-                        ReportResult result) { }
+                        ReportResult result, Optional<Set<Integer>> moneyColumns) { }
 }

@@ -18,6 +18,8 @@ import tools.jackson.databind.json.JsonMapper;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -49,7 +51,7 @@ public class GenerarReporteDinamicoSqlService {
         this.clock = clock;
     }
 
-    public record Generado(ReportResponse reporte, ReportResult datos) { }
+    public record Generado(ReportResponse reporte, ReportResult datos, String resumenComparativo) { }
 
     private static String buildTitulo(String solicitud) {
         String clean = solicitud.strip();
@@ -73,6 +75,16 @@ public class GenerarReporteDinamicoSqlService {
         String solicitud = solicitudNoviembreOriginal != null ? solicitudNoviembreOriginal : solicitudCallback;
         boolean noviembre = AgentToolTrace.esReporteNoviembre(solicitud);
         LocalDate today = LocalDate.now(clock);
+        var parsedComparison = IncomeComparisonReport.parse(solicitud, today.getYear());
+        if (parsedComparison.isPresent()) {
+            var comparison = parsedComparison.get();
+            String referenceSql = guard.validate(comparison.referenceSql());
+            String targetSql = guard.validate(comparison.targetSql());
+            var analysis = comparison.summarize(query.execute(referenceSql), query.execute(targetSql));
+            // Trace both guarded statements as text; never execute the joined trace.
+            return guardarReporte(solicitud, String.join("\n", referenceSql, targetSql), comparison.title(),
+                    analysis.data(), analysis.narrative(), Optional.of(IncomeComparisonReport.MONEY_COLUMNS));
+        }
         var explicitYear = AgentToolTrace.anioExplicitoReporteNoviembre(solicitud);
         int year = explicitYear.orElse(today.getYear());
         LocalDate start = LocalDate.of(year, 11, 1);
@@ -96,18 +108,23 @@ public class GenerarReporteDinamicoSqlService {
             throw new BusinessRuleException("No se pudo generar el reporte para el período solicitado");
         }
         ReportResult result = query.execute(sql);
-        UUID id = UUID.randomUUID();
         String titulo = buildTitulo(noviembre ? "Ingresos noviembre " + year + " (" + start + " a " + end + ")" : solicitud);
+        return guardarReporte(solicitud, sql, titulo, result, null, Optional.empty());
+    }
+
+    private Generado guardarReporte(String solicitud, String sql, String titulo, ReportResult result,
+                                    String resumenComparativo, Optional<Set<Integer>> columnasMonto) {
+        UUID id = UUID.randomUUID();
         List<List<String>> filas = result.rows().stream()
                 .map(row -> row.stream().map(v -> v == null ? "" : v.toString()).toList())
                 .toList();
-        String resumenAnalitico = buildResumenAnalitico(result, titulo);
-        String chart = ReportChartAdvisor.sugerir(result);
+        String resumenAnalitico = resumenComparativo == null ? buildResumenAnalitico(result, titulo) : resumenComparativo;
+        String chart = resumenComparativo == null ? ReportChartAdvisor.sugerir(result) : "BARRAS";
         if ("TABLA".equals(chart)) { chart = "BARRAS"; }
         var response = new ReportResponse(id, solicitud, sql, result.columns(), json.writeValueAsString(result.rows()),
                 chart, EXPORT_BASE + id + "/xlsx", EXPORT_BASE + id + "/pdf",
                 titulo, sql, filas, resumenAnalitico);
-        store.put(SecurityContextHolder.getContext().getAuthentication().getName(), response, result);
-        return new Generado(response, result);
+        store.put(SecurityContextHolder.getContext().getAuthentication().getName(), response, result, columnasMonto);
+        return new Generado(response, result, resumenComparativo);
     }
 }

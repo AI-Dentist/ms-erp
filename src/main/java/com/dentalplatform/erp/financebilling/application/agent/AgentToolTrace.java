@@ -42,9 +42,19 @@ public class AgentToolTrace {
                 ? OptionalInt.of(Integer.parseInt(match.group(1))) : OptionalInt.empty();
     }
 
-    String solicitudNoviembreOriginal() {
+    String solicitudOriginal() {
         Run run = CURRENT.get();
-        return run != null && esReporteNoviembre(run.originalInstruction) ? run.originalInstruction : null;
+        return run == null ? null : run.originalInstruction;
+    }
+
+    String solicitudNoviembreOriginal() {
+        String original = solicitudOriginal();
+        return esReporteNoviembre(original) ? original : null;
+    }
+
+    void comparisonRejected() {
+        Run run = CURRENT.get();
+        if (run != null) { run.comparisonRejected = true; }
     }
 
     void executed(String tool) {
@@ -85,6 +95,7 @@ public class AgentToolTrace {
         private boolean n8nSent;
         private UUID reportId;
         private boolean reportAttempted;
+        private boolean comparisonRejected;
         private NotificacionMulticanalPayload multichannel;
 
         public Run() { this(null); }
@@ -96,6 +107,7 @@ public class AgentToolTrace {
         public boolean n8nSent() { return n8nSent; }
         public UUID reportId() { return reportId; }
         public boolean reportAttempted() { return reportAttempted; }
+        public boolean comparisonRejected() { return comparisonRejected; }
         public NotificacionMulticanalPayload multichannel() { return multichannel; }
     }
 }

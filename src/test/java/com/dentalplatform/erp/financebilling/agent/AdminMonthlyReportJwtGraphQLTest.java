@@ -62,6 +62,7 @@ import static org.mockito.Mockito.*;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class AdminMonthlyReportJwtGraphQLTest {
     private static final String PROMPT = "genera un reporte de los ingresos del mes de noviembre";
+    private static final String COMPARISON = "Analiza los ingresos de noviembre, comparalos con octubre, identificá las posibles causas de la variación y generame un reporte.";
     private static final String REFUSAL = "No tengo permisos para generar reportes. Solo un usuario con privilegios de ADMIN puede solicitar esta acción. Si tienes acceso, por favor, realiza la solicitud correspondiente.";
     private static final String TOOL = "generarReporteDinamicoSqlTool";
     private static final String TRANSFER_REQUEST = "ingresos de octubre, solo transferencias bancarias";
@@ -72,7 +73,7 @@ class AdminMonthlyReportJwtGraphQLTest {
             mutation($i: String!) { ejecutarAgenteErp(instruccion: $i, modoAutonomoMonitoreo: false) {
               interaccionId instruccionOriginal respuestaNaturalAgente toolsMcpInvocadas
               accionCrudEjecutada notificacionN8nEnviada
-              reporteGenerado { reporteId consultaSqlEjecutada columnas filasJson titulo }
+              reporteGenerado { reporteId consultaSqlEjecutada columnas filasJson titulo urlDescargaExcel urlDescargaPdf }
             } }
             """;
     private static final String BUSINESS = """
@@ -165,6 +166,7 @@ class AdminMonthlyReportJwtGraphQLTest {
                         String callback = switch (MODE.get()) {
                             case "transfer" -> TRANSFER_REQUEST;
                             case "paraphrase" -> "ingresos de noviembre";
+                            case "bounded-comparison" -> COMPARISON;
                             default -> PROMPT;
                         };
                         message = Map.of("role", "assistant", "tool_calls", List.of(Map.of(
@@ -278,11 +280,261 @@ class AdminMonthlyReportJwtGraphQLTest {
     }
 
     private void assertExportAvailable(String admin, String id) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/v1/reports/export/" + id + "/xlsx"))
-                .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + admin).GET().build();
-        var response = HTTP.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        var response = download(admin, "/api/v1/reports/export/" + id + "/xlsx");
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.body()).startsWith((byte) 'P', (byte) 'K');
+    }
+
+    private HttpResponse<byte[]> download(String token, String path) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + token).GET().build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void comparisonGroundsTheAgreedPromptInBothModesAndExportsTheSameNumbers(boolean fallback) throws Exception {
+        MODE.set("ordinary");
+        if (fallback) { doReturn(AgentProvider.Modo.RESPALDO).when(provider).modo(); }
+        String year = fallback ? "2122" : "2124";
+        doReturn(Instant.parse(year + "-12-05T12:00:00Z")).when(clock).instant();
+        insertIncome((Integer.parseInt(year) - 1) + "-11-30T23:59:59", "EFECTIVO", 900);
+        insertIncome(year + "-09-30T23:59:59", "EFECTIVO", 901);
+        insertIncome(year + "-10-01T00:00:00", "EFECTIVO", 75);
+        insertIncome(year + "-10-31T23:59:59", "TRANSFERENCIA", 25);
+        insertIncome(year + "-11-01T00:00:00", "EFECTIVO", 50);
+        insertIncome(year + "-11-30T23:59:59", "TRANSFERENCIA", 110);
+        insertIncome(year + "-12-01T00:00:00", "EFECTIVO", 902);
+        String admin = token("comparison-admin-" + year, "ADMIN");
+        String business = BUSINESS.replace("2090", year);
+        var before = post(admin, business, Map.of());
+        var response = post(admin, MUTATION, Map.of("i", COMPARISON));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        var report = result.path("reporteGenerado");
+        assertSoftly(softly -> {
+            softly.assertThat(result.path("instruccionOriginal").asText()).isEqualTo(COMPARISON);
+            softly.assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo(
+                    (fallback ? AgentProvider.ETIQUETA_RESPALDO + " " : "")
+                            + "Ingresos del " + year + "-10-01 al " + year + "-10-31: Bs 100.00. "
+                            + "Ingresos del " + year + "-11-01 al " + year + "-11-30: Bs 160.00. "
+                            + "Variación (noviembre − octubre): Bs 60.00 (60.00 %). "
+                            + "Aportes observados por método de pago: EFECTIVO Bs -25.00; TRANSFERENCIA Bs 85.00. "
+                            + "Estos datos no permiten determinar causas. Descargas: Excel " + report.path("urlDescargaExcel").asText()
+                            + " y PDF " + report.path("urlDescargaPdf").asText() + ".");
+            softly.assertThat(result.path("toolsMcpInvocadas").toString()).isEqualTo("[\"" + TOOL + "\"]");
+            softly.assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+            softly.assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+            softly.assertThat(report.path("reporteId").asText()).isNotBlank();
+            softly.assertThat(REQUESTS).isEmpty();
+        });
+        assertThat(JSON.readTree(report.path("filasJson").asText())).isEqualTo(JSON.readTree("""
+                [["TOTAL",100.00,160.00,60.00,60.00],
+                 ["EFECTIVO",75.00,50.00,-25.00,-33.33],
+                 ["TRANSFERENCIA",25.00,110.00,85.00,340.00]]
+                """));
+        var recorded = historyEntry(admin, result);
+        assertThat(recorded.path("respuestaNaturalAgente")).isEqualTo(result.path("respuestaNaturalAgente"));
+        assertThat(recorded.path("toolsMcpInvocadas")).isEqualTo(result.path("toolsMcpInvocadas"));
+        assertThat(recorded.path("reporteGenerado").path("reporteId")).isEqualTo(report.path("reporteId"));
+        String xlsx = report.path("urlDescargaExcel").asText();
+        assertThat(download(token("other-admin", "ADMIN"), xlsx).statusCode()).isEqualTo(404);
+        assertThat(download(token("comparison-cashier", "CAJERO"), xlsx).statusCode()).isEqualTo(403);
+        var spreadsheet = download(admin, xlsx);
+        assertThat(spreadsheet.statusCode()).isEqualTo(200);
+        try (var workbook = new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(spreadsheet.body()))) {
+            var sheet = workbook.getSheetAt(0);
+            assertThat(sheet.getRow(10).getCell(1).getStringCellValue()).contains(year + "-10");
+            assertThat(sheet.getRow(10).getCell(2).getStringCellValue()).contains(year + "-11");
+            var total = sheet.getRow(11);
+            assertThat(total.getCell(0).getStringCellValue()).isEqualTo("TOTAL");
+            assertThat(total.getCell(1).getNumericCellValue()).isEqualTo(100);
+            assertThat(total.getCell(1).getCellStyle().getDataFormatString()).contains("Bs");
+            assertThat(total.getCell(2).getNumericCellValue()).isEqualTo(160);
+            assertThat(total.getCell(3).getNumericCellValue()).isEqualTo(60);
+            assertThat(total.getCell(4).getNumericCellValue()).isEqualTo(60);
+            assertThat(sheet.getRow(13).getCell(0).getStringCellValue()).isEqualTo("TRANSFERENCIA");
+            assertThat(sheet.getRow(13).getCell(3).getNumericCellValue()).isEqualTo(85);
+        }
+        var pdf = download(admin, report.path("urlDescargaPdf").asText());
+        assertThat(pdf.statusCode()).isEqualTo(200);
+        try (var reader = new org.openpdf.text.pdf.PdfReader(pdf.body())) {
+            assertThat(new org.openpdf.text.pdf.parser.PdfTextExtractor(reader).getTextFromPage(1))
+                    .contains(year + "-10", year + "-11", "Bs 100.00", "Bs 160.00", "Bs 60.00", "TRANSFERENCIA", "Bs 85.00");
+        }
+        verify(reportQuery, times(2)).execute(any());
+        assertThat(post(admin, business, Map.of())).isEqualTo(before);
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    @Test void comparisonWithZeroBaseDoesNotInventAPercentage() throws Exception {
+        doReturn(AgentProvider.Modo.RESPALDO).when(provider).modo();
+        doReturn(Instant.parse("2095-12-05T12:00:00Z")).when(clock).instant();
+        insertIncome("2095-11-01T00:00:00", "EFECTIVO", 20);
+        var response = post(token("zero-base-admin", "ADMIN"), MUTATION, Map.of("i", COMPARISON));
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        assertThat(result.path("respuestaNaturalAgente").asText()).contains(
+                "Ingresos del 2095-10-01 al 2095-10-31: Bs 0.00.",
+                "Variación (noviembre − octubre): Bs 20.00 (no calculable: ingresos de octubre = Bs 0.00).");
+        assertThat(JSON.readTree(result.path("reporteGenerado").path("filasJson").asText()).get(0))
+                .isEqualTo(JSON.readTree("[\"TOTAL\",0.00,20.00,20.00,\"No calculable (base 0)\"]"));
+        assertThat(REQUESTS).isEmpty();
+    }
+
+    @Test void cashierComparisonIsForbiddenBeforeReadingAndRecordsDeniedHistory() throws Exception {
+        MODE.set("ordinary");
+        String cashier = token("cashier-comparison", "CAJERO");
+        String admin = token("comparison-state-admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var priorHistory = post(cashier, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
+        var response = post(cashier, MUTATION, Map.of("i", COMPARISON));
+        assertThat(response.path("data").isNull()).isTrue();
+        assertThat(response.path("errors").toString()).contains("FORBIDDEN");
+        var history = post(cashier, HISTORY, Map.of()).path("data").path("listarHistorialAgente");
+        assertThat(history.size()).isEqualTo(priorHistory.size() + 1);
+        var denied = history.get(0);
+        assertThat(denied.path("instruccionOriginal").asText()).isEqualTo(COMPARISON);
+        assertThat(denied.path("respuestaNaturalAgente").asText()).isEqualTo("Acción no autorizada para su rol; no se ejecutó nada.");
+        assertThat(denied.path("reporteGenerado").isNull()).isTrue();
+        assertThat(denied.path("toolsMcpInvocadas").isEmpty()).isTrue();
+        assertThat(denied.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(denied.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        assertThat(REQUESTS).isEmpty();
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(reportQuery, notifications, rabbit);
+    }
+
+    @Test void mcpComparisonReturnsGroundedDataAndDeniesCashier() throws Exception {
+        MODE.set("ordinary");
+        doReturn(Instant.parse("2126-12-05T12:00:00Z")).when(clock).instant();
+        insertIncome("2126-10-31T23:59:59", "EFECTIVO", 80);
+        insertIncome("2126-11-01T00:00:00", "EFECTIVO", 60);
+        String admin = token("comparison-mcp-admin", "ADMIN");
+        var initialized = mcp(admin, null, Map.of("jsonrpc", "2.0", "id", 1, "method", "initialize",
+                "params", Map.of("protocolVersion", "2025-06-18", "capabilities", Map.of(),
+                        "clientInfo", Map.of("name", "analyst-test", "version", "1"))));
+        assertThat(initialized.statusCode()).isEqualTo(200);
+        String session = initialized.headers().firstValue("Mcp-Session-Id").orElseThrow();
+        assertThat(mcp(admin, session, Map.of("jsonrpc", "2.0", "method", "notifications/initialized")).statusCode())
+                .isEqualTo(202);
+        var call = Map.of("jsonrpc", "2.0", "id", 2, "method", "tools/call",
+                "params", Map.of("name", TOOL, "arguments", Map.of("solicitud", "Compara los ingresos de noviembre con octubre")));
+        var response = mcpPayload(mcp(admin, session, call));
+        assertThat(response.has("error") || response.path("result").path("isError").asBoolean()).as(response.toString()).isFalse();
+        assertThat(response.toString()).contains("resumenComparativo", "Bs 80.00", "Bs 60.00", "Bs -20.00 (-25.00 %)",
+                "Estos datos no permiten determinar causas.", "urlDescargaExcel", "urlDescargaPdf");
+        var denied = mcpPayload(mcp(token("comparison-mcp-cashier", "CAJERO"), session, call));
+        assertThat(denied.has("error") || denied.path("result").path("isError").asBoolean()).as(denied.toString()).isTrue();
+        assertThat(denied.toString()).doesNotContain("Bs 80.00", "urlDescargaExcel");
+        verify(reportQuery, times(2)).execute(any());
+        verifyNoInteractions(notifications, rabbit);
+        assertThat(REQUESTS).isEmpty();
+    }
+
+    private HttpResponse<String> mcp(String jwt, String session, Map<String, ?> payload) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/mcp"))
+                .timeout(Duration.ofSeconds(30)).header("Authorization", "Bearer " + jwt)
+                .header("Content-Type", "application/json").header("Accept", "application/json, text/event-stream")
+                .header("Idempotency-Key", " ").POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(payload)));
+        if (session != null) { request.header("Mcp-Session-Id", session).header("MCP-Protocol-Version", "2025-06-18"); }
+        return HTTP.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private JsonNode mcpPayload(HttpResponse<String> response) {
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        String body = response.body();
+        if (body.stripLeading().startsWith("{")) { return JSON.readTree(body); }
+        return JSON.readTree(body.lines().filter(line -> line.startsWith("data:"))
+                .map(line -> line.substring(5).strip()).findFirst().orElseThrow());
+    }
+
+    @Test void naturalMonthComparisonUsesClockOrExplicitYearAndNamedDirection() throws Exception {
+        MODE.set("ordinary");
+        doReturn(Instant.parse("2131-12-05T12:00:00Z")).when(clock).instant();
+        insertIncome("2131-10-01T00:00:00", "EFECTIVO", 75);
+        insertIncome("2131-11-30T23:59:59", "EFECTIVO", 100);
+        insertIncome("2025-02-28T23:59:59", "EFECTIVO", 80);
+        insertIncome("2025-03-01T00:00:00", "EFECTIVO", 60);
+        insertIncome("2129-02-28T23:59:59", "EFECTIVO", 20);
+        insertIncome("2129-06-15T12:00:00", "TRANSFERENCIA", 900);
+        insertIncome("2129-12-31T23:59:59", "EFECTIVO", 100);
+        insertIncome("2130-01-01T00:00:00", "TRANSFERENCIA", 901);
+        String admin = token("named-months-admin", "ADMIN");
+        assertComparison(admin, "Compara los ingresos de noviembre con octubre", "2131-10-01", "2131-11-01",
+                "noviembre − octubre", "[\"TOTAL\",75,100,25,33.33]");
+        assertComparison(admin, "Compará los ingresos de marzo con febrero de 2025", "2025-02-01", "2025-03-01",
+                "marzo − febrero", "[\"TOTAL\",80,60,-20,-25]");
+        assertComparison(admin, "Compara los ingresos de febrero con diciembre de 2129", "2129-12-01", "2129-02-01",
+                "febrero − diciembre", "[\"TOTAL\",100,20,-80,-80]");
+        assertThat(REQUESTS).isEmpty();
+        verifyNoInteractions(notifications, rabbit);
+    }
+
+    private void assertComparison(String admin, String instruction, String reference, String target,
+                                  String direction, String expectedTotal) throws Exception {
+        var response = post(admin, MUTATION, Map.of("i", instruction));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("respuestaNaturalAgente").asText()).contains("Variación (" + direction + ")", "no permiten determinar causas");
+        assertThat(result.path("toolsMcpInvocadas").toString()).isEqualTo("[\"" + TOOL + "\"]");
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        var report = result.path("reporteGenerado");
+        assertThat(report.path("columnas").get(1).asText()).startsWith(reference);
+        assertThat(report.path("columnas").get(2).asText()).startsWith(target);
+        var statements = report.path("consultaSqlEjecutada").asText().lines().toList();
+        assertThat(statements).hasSize(2);
+        for (int i = 0; i < statements.size(); i++) {
+            var start = java.time.LocalDate.parse(i == 0 ? reference : target);
+            assertThat(statements.get(i)).contains("day >= '" + start + "' AND day <= '" + start.withDayOfMonth(start.lengthOfMonth()) + "'");
+        }
+        var rows = JSON.readTree(report.path("filasJson").asText());
+        assertThat(rows.size()).isEqualTo(2);
+        var expected = JSON.readTree(expectedTotal);
+        assertThat(rows.get(0).get(0).asText()).isEqualTo("TOTAL");
+        for (int cell = 1; cell < 5; cell++) {
+            assertThat(rows.get(0).get(cell).decimalValue()).isEqualByComparingTo(expected.get(cell).decimalValue());
+        }
+        assertThat(historyEntry(admin, result).path("reporteGenerado").path("reporteId")).isEqualTo(report.path("reporteId"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"Compará los ingresos de marzo con febrero, solo transferencias",
+            "Compara los ingresos de marzo de 2026 con febrero de 2025", "Compara los ingresos de marzo con marzo"})
+    void unsupportedComparisonDoesNotSilentlyDropConstraints(String instruction) throws Exception {
+        MODE.set("bounded-comparison");
+        String admin = token("unsupported-comparison-admin", "ADMIN");
+        var before = businessSnapshot(admin);
+        var response = post(admin, MUTATION, Map.of("i", instruction));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo("No se pudo completar la solicitud: "
+                + "Indique dos meses distintos del mismo año, sin filtros adicionales, para comparar ingresos");
+        assertThat(result.path("reporteGenerado").isNull()).isTrue();
+        assertThat(result.path("toolsMcpInvocadas").isEmpty()).isTrue();
+        assertThat(result.path("accionCrudEjecutada").isNull()).isTrue();
+        assertThat(result.path("notificacionN8nEnviada").asBoolean()).isFalse();
+        assertThat(historyEntry(admin, result).path("respuestaNaturalAgente")).isEqualTo(result.path("respuestaNaturalAgente"));
+        assertThat(REQUESTS).isEmpty();
+        assertThat(businessSnapshot(admin)).isEqualTo(before);
+        verifyNoInteractions(reportQuery, notifications, rabbit);
+    }
+
+    @Test void modelCallbackCannotReplaceAnUnrecognizedRequestWithTheFixedComparison() throws Exception {
+        MODE.set("bounded-comparison");
+        String admin = token("bounded-callback-admin", "ADMIN");
+        var response = post(admin, MUTATION, Map.of("i", "Quiero un reporte filtrado por transferencias"));
+        assertThat(response.has("errors")).as(response.toString()).isFalse();
+        var result = response.path("data").path("ejecutarAgenteErp");
+        assertThat(result.path("respuestaNaturalAgente").asText()).isEqualTo("No se pudo completar la solicitud: "
+                + "La comparación debe coincidir con la solicitud original");
+        assertThat(result.path("reporteGenerado").isNull()).isTrue();
+        assertThat(result.path("toolsMcpInvocadas").isEmpty()).isTrue();
+        assertThat(historyEntry(admin, result).path("respuestaNaturalAgente")).isEqualTo(result.path("respuestaNaturalAgente"));
+        assertThat(CALLBACK_REQUESTS.get()).isEqualTo(1);
+        assertThat(SQL_REQUESTS.get()).isZero();
+        verifyNoInteractions(reportQuery, notifications, rabbit);
     }
 
     private void assertReport(JsonNode response) {

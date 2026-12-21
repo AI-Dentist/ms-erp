@@ -1,9 +1,11 @@
 package com.dentalplatform.erp.financebilling.application.agent;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.dentalplatform.erp.financebilling.application.command.RegistrarEgresoCommand;
 import com.dentalplatform.erp.financebilling.application.command.ReprogramarPlanPagosCommand;
 import com.dentalplatform.erp.financebilling.application.port.MonitoreoNegocioPort.CuotaVencida;
 import com.dentalplatform.erp.financebilling.application.report.GenerarReporteDinamicoSqlService;
+import com.dentalplatform.erp.financebilling.application.report.IncomeComparisonReport;
 import com.dentalplatform.erp.financebilling.application.usecase.AnularOrdenCobroUseCase;
 import com.dentalplatform.erp.financebilling.application.usecase.ConsultarFinanzasUseCase;
 import com.dentalplatform.erp.financebilling.application.usecase.DispararAlertaCobranzaUseCase;
@@ -44,6 +46,7 @@ public class ErpMcpToolsService {
     private static final String READ_OR_PLAN = "hasAnyRole('ADMIN','CAJERO','RECEPCIONISTA')";
     static final int MAX_OVERDUE_ROWS = 50;
     static final int SAMPLE_ROWS = 10;
+    public static final String COMPARACION_NO_AUTORIZADA = "La comparación debe coincidir con la solicitud original";
 
     private final MonitoreoNegocioUseCase monitoring;
     private final ConsultarFinanzasUseCase finances;
@@ -218,19 +221,25 @@ public class ErpMcpToolsService {
     @Tool(description = "Genera un reporte a partir de una solicitud en lenguaje natural: traduce a un SELECT de "
             + "PostgreSQL sobre las vistas de reportes aprobadas (ingresos, órdenes por estado, precios de servicios), "
             + "lo valida como solo lectura y lo ejecuta. Devuelve columnas, una muestra de filas, el gráfico sugerido "
-            + "(BARRAS, LINEAS o TORTA) y los enlaces de descarga Excel/PDF. Solo ADMIN.")
+            + "(BARRAS, LINEAS o TORTA) y enlaces Excel/PDF. Para comparar ingresos de dos meses del mismo año, "
+            + "indique ambos meses por nombre y, opcionalmente, el año (sin filtros adicionales). Solo ADMIN.")
     @ToolCategory(ToolCategory.REPORTE)
     @PreAuthorize(ADMIN)
     public ReporteTool generarReporteDinamicoSqlTool(
             @ToolParam(description = "Solicitud del reporte en lenguaje natural, hasta 500 caracteres") String solicitud) {
         trace.reportAttempted();
+        String original = trace.solicitudOriginal();
+        if (original != null && !original.equals(solicitud) && IncomeComparisonReport.isCandidate(solicitud)) {
+            trace.comparisonRejected();
+            throw new BusinessRuleException(COMPARACION_NO_AUTORIZADA);
+        }
         var generated = reports.ejecutar(solicitud, trace.solicitudNoviembreOriginal());
         var report = generated.reporte();
         trace.executed("generarReporteDinamicoSqlTool");
         trace.report(report.reporteId());
         return new ReporteTool(report.reporteId(), report.consultaSqlEjecutada(), report.columnas(),
                 generated.datos().rows().size(), generated.datos().rows().stream().limit(SAMPLE_ROWS).toList(),
-                report.tipoGraficoSugerido(), report.urlDescargaExcel(), report.urlDescargaPdf());
+                report.tipoGraficoSugerido(), report.urlDescargaExcel(), report.urlDescargaPdf(), generated.resumenComparativo());
     }
 
     // ---- Collection automation (n8n) --------------------------------------------------------------------------
@@ -414,7 +423,7 @@ public class ErpMcpToolsService {
     public record OrdenAnuladaTool(UUID ordenCobroId, String estado) { }
     public record ReporteTool(UUID reporteId, String consultaSqlEjecutada, List<String> columnas, int totalFilas,
                               List<List<Object>> muestraFilas, String tipoGraficoSugerido, String urlDescargaExcel,
-                              String urlDescargaPdf) { }
+                              String urlDescargaPdf, @JsonInclude(JsonInclude.Include.NON_NULL) String resumenComparativo) { }
     public record AlertaCobranzaTool(boolean notificacionEnviada, int enviados, int omitidosPorDuplicado, int fallidos,
                                      int noElegibles, String motivo) { }
 }

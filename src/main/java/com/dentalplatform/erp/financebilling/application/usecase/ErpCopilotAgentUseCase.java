@@ -12,6 +12,7 @@ import com.dentalplatform.erp.financebilling.application.guardrail.PromptInjecti
 import com.dentalplatform.erp.financebilling.application.guardrail.PromptInjectionGuardrail;
 import com.dentalplatform.erp.financebilling.application.port.AgentModelPort;
 import com.dentalplatform.erp.financebilling.application.port.N8nNotificationPort;
+import com.dentalplatform.erp.financebilling.application.report.IncomeComparisonReport;
 import com.dentalplatform.erp.financebilling.domain.model.AgenteInteraccion;
 import com.dentalplatform.erp.financebilling.domain.repository.AgenteInteraccionRepository;
 import com.dentalplatform.erp.shared.domain.exception.BusinessRuleException;
@@ -116,8 +117,18 @@ public class ErpCopilotAgentUseCase {
         var run = trace.begin(instruccion);
         String answer;
         try {
-            answer = modoAutonomoMonitoreo ? autonomo(instruccion, mode) : mode == AgentProvider.Modo.IA
-                    ? modelo(instruccion) : planner.planificar(instruccion);
+            if (modoAutonomoMonitoreo) {
+                answer = autonomo(instruccion, mode);
+            } else if (IncomeComparisonReport.isCandidate(instruccion)) {
+                var report = tools.generarReporteDinamicoSqlTool(instruccion);
+                answer = report.resumenComparativo() + " Descargas: Excel " + report.urlDescargaExcel()
+                        + " y PDF " + report.urlDescargaPdf() + ".";
+            } else {
+                answer = mode == AgentProvider.Modo.IA ? modelo(instruccion) : planner.planificar(instruccion);
+                if (run.comparisonRejected()) {
+                    throw new BusinessRuleException(ErpMcpToolsService.COMPARACION_NO_AUTORIZADA);
+                }
+            }
             // Only this explicit report request has a dispatch fallback, and only if no report was attempted.
             // AccessDeniedException leaves modelo before this point and remains auditable below.
             if (!modoAutonomoMonitoreo && mode == AgentProvider.Modo.IA
