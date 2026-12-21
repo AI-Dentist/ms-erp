@@ -69,7 +69,14 @@ type OfflineSyncSession {
     expiresAt: DateTime!
 }
 
+type CuentaPaciente {
+    pacienteId: ID!
+    username: String!
+    passwordTemporal: String!
+}
+
 type Mutation {
+    crearCuentaPaciente(pacienteId: ID!): CuentaPaciente!
     sincronizarOperacionOffline(input: OfflineOperationInput!): OfflineOperationReceipt!
     prepararSyncOffline(input: PrepararSyncOfflineInput!): OfflineSyncChallenge!
     confirmarSyncOffline(sessionId: UUID!): OfflineSyncSession!

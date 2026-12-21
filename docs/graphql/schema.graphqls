@@ -39,6 +39,12 @@ type Consultorio {
   ubicacion: String
 }
 
+type CuentaPaciente {
+  pacienteId: ID!
+  passwordTemporal: String!
+  username: String!
+}
+
 type CuotaPago {
   estado: EstadoCuota!
   fechaPago: DateTime
@@ -198,6 +204,7 @@ type Mutation {
   configurarPlanDePagos(input: ConfigurarPlanPagosInput!): OrdenCobro!
   confirmarSyncOffline(sessionId: UUID!): OfflineSyncSession!
   crearConsultorio(input: CrearConsultorioInput!): Consultorio!
+  crearCuentaPaciente(pacienteId: ID!): CuentaPaciente!
   crearEspecialidad(codigo: String!, descripcion: String, nombre: String!): Especialidad!
   crearOdontologo(input: CrearOdontologoInput!): Odontologo!
   crearOrdenCobroManual(input: CrearOrdenCobroInput!): OrdenCobro!
