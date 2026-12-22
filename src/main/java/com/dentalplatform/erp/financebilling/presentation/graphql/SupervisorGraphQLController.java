@@ -66,7 +66,11 @@ public class SupervisorGraphQLController {
 
     @QueryMapping
     @PreAuthorize("hasRole('ADMIN')")
-    public List<EjecucionMonitoreo> listarEjecucionesMonitoreo(@Argument UUID monitoreoId, @Argument int limite) {
+    public List<EjecucionMonitoreo> listarEjecucionesMonitoreo(@Argument UUID monitoreoId, @Argument Integer limite) {
+        // The schema argument is nullable: an explicit null means the documented default, not a server error.
+        if (limite == null) {
+            limite = 20;
+        }
         if (limite < 1 || limite > MAX_RUNS) {
             throw new BusinessRuleException("El límite debe estar entre 1 y " + MAX_RUNS);
         }

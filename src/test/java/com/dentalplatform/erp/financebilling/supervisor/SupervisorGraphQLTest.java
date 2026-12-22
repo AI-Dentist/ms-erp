@@ -227,6 +227,12 @@ class SupervisorGraphQLTest {
         assertThat(latest.path("notificacion").path("entregaConfirmada").asBoolean()).isFalse();
         assertThat(runs.get(1).path("notificacion").path("aceptadaPorN8n").asBoolean()).isFalse();
 
+        // The schema argument is nullable: an explicit null uses the default limit instead of failing.
+        var explicitNull = new java.util.HashMap<String, Object>();
+        explicitNull.put("id", id);
+        explicitNull.put("n", null);
+        assertThat(ok(post(a, RUNS, explicitNull)).path("listarEjecucionesMonitoreo")).hasSize(2);
+
         assertThat(ok(post(a, RUNS, Map.of("id", id, "n", 1))).path("listarEjecucionesMonitoreo")).hasSize(1);
         for (int bad : new int[]{0, -1, 101}) {
             JsonNode response = post(a, RUNS, Map.of("id", id, "n", bad));
