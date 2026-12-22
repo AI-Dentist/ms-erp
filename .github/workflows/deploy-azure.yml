@@ -21,5 +21,8 @@ jobs:
           printf '%s\n' "$SSH_KEY" > "$HOME/.ssh/azure_deploy"
           chmod 600 "$HOME/.ssh/azure_deploy"
           ssh-keyscan -H 20.83.242.208 >> "$HOME/.ssh/known_hosts"
+          remote() { ssh -i "$HOME/.ssh/azure_deploy" -o IdentitiesOnly=yes azureuser@20.83.242.208 "bash -s $1" < deploy/azure/release.sh; }
+          remote prepare
           rsync -az --delete --exclude .git --exclude .env -e "ssh -i $HOME/.ssh/azure_deploy -o IdentitiesOnly=yes" ./ azureuser@20.83.242.208:/home/azureuser/deploy/ms-erp/
           ssh -i "$HOME/.ssh/azure_deploy" -o IdentitiesOnly=yes azureuser@20.83.242.208 'cd /home/azureuser/deploy/ms-erp && docker compose up -d --build --remove-orphans'
+          remote verify

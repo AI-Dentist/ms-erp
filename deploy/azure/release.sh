@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Runs on the production VM around a release.
+#   prepare: refuse a non-production target, back up the database and source, and keep the running image.
+#   verify:  wait until the service is healthy; otherwise restore the previous image and fail.
+set -euo pipefail
+umask 077
+app=${APP_DIR:-/home/azureuser/deploy/ms-erp}
+backups=${BACKUP_DIR:-/home/azureuser/backups/ms-erp}
+services="ms1-erp"
+die() { echo "$1" >&2; exit 1; }
+
+prepare() {
+  # Without this line plain docker compose selects the root development stack.
+  grep -qE '^COMPOSE_FILE="?deploy/azure/compose\.yml"?[[:space:]]*$' .env || die 'Refused: .env does not select the production compose file'
+  mkdir -p "$backups"
+  : > "$backups/previous.partial"
+  for service in $services; do
+    container=$(docker compose ps -q "$service" </dev/null)
+    [ -n "$container" ] || die "Refused: $service is not running"
+    name=$(docker inspect -f '{{.Config.Image}}' "$container")
+    name=${name%%:*}:$(case "$name" in *:*) echo "${name##*:}" ;; *) echo latest ;; esac)
+    docker image tag "$(docker inspect -f '{{.Image}}' "$container")" "${name%%:*}:previous"
+    echo "$name" >> "$backups/previous.partial"
+  done
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  dump="$backups/$stamp.dump"
+  docker compose exec -T postgres-erp sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' </dev/null > "$dump.partial"
+  docker compose exec -T postgres-erp pg_restore --list < "$dump.partial" > /dev/null || die 'Refused: the database backup is unreadable'
+  mv "$dump.partial" "$dump"
+  tar --ignore-failed-read -czf "$backups/$stamp-source.tgz" --exclude=./.env --exclude=./.git --exclude=./target --exclude=./vendor --exclude=./node_modules .
+  mv "$backups/previous.partial" "$backups/previous"
+  echo "Prepared $stamp"
+}
+
+healthy() {
+  # Security must answer an anonymous call: 502 means still starting, 200 means unprotected.
+  code=$(curl -s -o /dev/null --max-time 5 -w '%{http_code}' -X POST -H 'content-type: application/json' \
+    -d '{"query":"{__typename}"}' https://20-83-242-208.sslip.io/api/erp/graphql || true)
+  [ "$code" = 401 ]
+}
+
+verify() {
+  for _ in $(seq 1 "${ATTEMPTS:-60}"); do
+    if healthy; then echo 'Healthy'; return 0; fi
+    sleep "${INTERVAL:-5}"
+  done
+  docker compose logs --no-color --tail=5 $services </dev/null | cut -c1-200 >&2 || true
+  while read -r name; do docker image tag "${name%%:*}:previous" "$name"; done < "$backups/previous"
+  docker compose up -d --no-build $services </dev/null
+  die 'Unhealthy release: previous image restored'
+}
+
+cd "$app"
+case "${1:-}" in prepare) prepare ;; verify) verify ;; *) die 'Usage: release.sh prepare|verify' ;; esac
