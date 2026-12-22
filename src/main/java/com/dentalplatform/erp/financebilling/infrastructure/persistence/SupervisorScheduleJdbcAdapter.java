@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -67,6 +68,14 @@ public class SupervisorScheduleJdbcAdapter implements SupervisorScheduleStore {
                 WHERE id = ? AND owner_id = ? AND owner_issuer = ? AND owner_subject = ?
                 """ + (lock ? "FOR UPDATE" : ""), ROW, id, owner.userId(), owner.issuer(), owner.subject())
                 .stream().findFirst();
+    }
+
+    @Override
+    public List<SupervisorSchedule> listOwned(OwnerBinding owner) {
+        return jdbc.query("""
+                SELECT * FROM supervisor_schedules
+                WHERE owner_id = ? AND owner_issuer = ? AND owner_subject = ? ORDER BY id
+                """, ROW, owner.userId(), owner.issuer(), owner.subject());
     }
 
     @Override

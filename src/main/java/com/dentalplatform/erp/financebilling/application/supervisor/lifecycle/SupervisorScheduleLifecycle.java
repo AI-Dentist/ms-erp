@@ -10,6 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 
 import static com.dentalplatform.erp.financebilling.application.supervisor.lifecycle.SupervisorSchedule.Status.*;
@@ -36,6 +37,10 @@ public class SupervisorScheduleLifecycle {
         var objective = SupervisorObjective.parse(instruction);
         return store.insert(owner, objective, nextRun(objective)).map(SupervisorScheduleLifecycle::view)
                 .orElseThrow(() -> new BusinessRuleException("Ya existe un monitoreo activo o pausado para este objetivo"));
+    }
+
+    public List<View> list() {
+        return store.listOwned(authorization.currentAdmin()).stream().map(SupervisorScheduleLifecycle::view).toList();
     }
 
     public View read(UUID id) { return view(owned(id, false)); }

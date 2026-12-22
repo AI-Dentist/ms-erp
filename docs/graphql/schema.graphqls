@@ -54,6 +54,15 @@ type CuotaPago {
   numeroCuota: Int!
 }
 
+type EjecucionMonitoreo {
+  estado: EstadoEjecucionMonitoreo!
+  evaluadaEn: DateTime
+  eventoId: UUID!
+  hallazgos: [HallazgoMonitoreo!]!
+  notificacion: NotificacionMonitoreo!
+  vencimiento: DateTime!
+}
+
 type EmpresaConfig {
   direccion: String!
   emailContacto: String
@@ -87,6 +96,13 @@ type GastoPagadoPaciente {
   moneda: String!
   pacienteId: UUID!
   totalPagadoBs: BigDecimal
+}
+
+type HallazgoMonitoreo {
+  estado: EstadoHallazgoMonitoreo!
+  mensaje: String!
+  recomendacion: String
+  senal: SenalMonitoreoNegocio!
 }
 
 type JornadaOffline {
@@ -176,6 +192,14 @@ type McpToolMetadata {
   nombre: String!
 }
 
+type MonitoreoNegocio {
+  estado: EstadoMonitoreoNegocio!
+  frecuenciaMinutos: Int!
+  id: UUID!
+  proximaEjecucion: DateTime
+  senales: [SenalMonitoreoNegocio!]!
+}
+
 type MovimientoCaja {
   categoria: String!
   descripcion: String!
@@ -200,12 +224,14 @@ type Mutation {
   actualizarPaciente(id: UUID!, input: ActualizarPacienteInput!): Paciente!
   actualizarServicioOdontologico(id: UUID!, input: ActualizarServicioInput!): ServicioOdontologico!
   actualizarUsuario(id: UUID!, input: ActualizarUsuarioInput!): Usuario!
+  cancelarMonitoreoNegocio(monitoreoId: UUID!): MonitoreoNegocio!
   cobrarCuotaEnEfectivo(input: CobrarEfectivoInput!): Recibo!
   configurarPlanDePagos(input: ConfigurarPlanPagosInput!): OrdenCobro!
   confirmarSyncOffline(sessionId: UUID!): OfflineSyncSession!
   crearConsultorio(input: CrearConsultorioInput!): Consultorio!
   crearCuentaPaciente(pacienteId: ID!): CuentaPaciente!
   crearEspecialidad(codigo: String!, descripcion: String, nombre: String!): Especialidad!
+  crearMonitoreoNegocio(instruccion: String!): MonitoreoNegocio!
   crearOdontologo(input: CrearOdontologoInput!): Odontologo!
   crearOrdenCobroManual(input: CrearOrdenCobroInput!): OrdenCobro!
   crearPaciente(input: CrearPacienteInput!): Paciente!
@@ -221,13 +247,22 @@ type Mutation {
   eliminarServicioOdontologico(id: UUID!): Boolean!
   generarQrPagoFacil(ciNitCliente: String!, cuotaId: UUID!, razonSocialCliente: String!): TransaccionQr!
   generarReporteManual(input: ReporteManualInput!): ReporteGenerativoPayload!
+  pausarMonitoreoNegocio(monitoreoId: UUID!): MonitoreoNegocio!
   prepararSyncOffline(input: PrepararSyncOfflineInput!): OfflineSyncChallenge!
+  reanudarMonitoreoNegocio(monitoreoId: UUID!): MonitoreoNegocio!
   registrarEgresoCaja(input: RegistrarEgresoInput!): MovimientoCaja!
   simularConfirmacionQrDev(pagofacilTransactionId: String!): Recibo!
   sincronizarOperacionOffline(input: OfflineOperationInput!): OfflineOperationReceipt!
   verificarPagoQrPagoFacil(pagofacilTransactionId: String!): Recibo
   vincularIdentidadOdontologo(input: VincularIdentidadOdontologoInput!): UUID!
   vincularIdentidadUsuario(input: VincularIdentidadUsuarioInput!): UUID!
+}
+
+"aceptadaPorN8n: n8n aceptó la solicitud del webhook. entregaConfirmada: siempre false; el ERP no consulta la entrega a Telegram."
+type NotificacionMonitoreo {
+  aceptadaPorN8n: Boolean!
+  entregaConfirmada: Boolean!
+  resultado: ResultadoNotificacionMonitoreo!
 }
 
 type NotificacionMulticanalPayload {
@@ -335,9 +370,11 @@ type Query {
   listarAuditLogs(limite: Int = 50): [AuditLog!]!
   listarConsultorios: [Consultorio!]!
   listarCuotasPendientesPorPaciente(pacienteId: UUID!): [CuotaPago!]!
+  listarEjecucionesMonitoreo(limite: Int = 20, monitoreoId: UUID!): [EjecucionMonitoreo!]!
   listarEntidadesReporte: [EntidadReporte!]!
   listarEspecialidades: [Especialidad!]!
   listarHistorialAgente(limite: Int = 20): [AgenteInteraccionResponse!]!
+  listarMonitoreosNegocio: [MonitoreoNegocio!]!
   listarOdontologos(soloActivos: Boolean = true): [Odontologo!]!
   listarOrdenesCobro(estado: EstadoOrdenCobro, pacienteId: UUID): [OrdenCobro!]!
   listarPacientes(busqueda: String): [Paciente!]!
@@ -464,6 +501,26 @@ enum EstadoCuota {
   VENCIDA
 }
 
+enum EstadoEjecucionMonitoreo {
+  ABANDONED
+  COMPLETED
+  EVALUATING
+  FAILED
+  SUPERSEDED
+}
+
+enum EstadoHallazgoMonitoreo {
+  DETECTED
+  NOT_DETECTED
+  UNAVAILABLE
+}
+
+enum EstadoMonitoreoNegocio {
+  ACTIVE
+  CANCELLED
+  PAUSED
+}
+
 enum EstadoOrdenCobro {
   ANULADO
   PAGADO
@@ -495,6 +552,24 @@ enum OfflineOperationType {
   CASH_PAYMENT
   MANUAL_ORDER
   PATIENT_CREATE
+}
+
+enum ResultadoNotificacionMonitoreo {
+  DISABLED
+  INVALID_DECISION
+  NOT_ATTEMPTED
+  NOT_CONFIGURED
+  NO_DETECTION
+  SUPPRESSED_UNCHANGED
+  UNCONFIRMED
+  WEBHOOK_ACCEPTED
+  WEBHOOK_REJECTED
+}
+
+enum SenalMonitoreoNegocio {
+  FALLING_INCOME
+  OVERDUE_DEBT
+  STOCK_SHORTAGE
 }
 
 enum TipoMovimientoCaja {

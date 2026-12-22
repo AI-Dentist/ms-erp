@@ -702,3 +702,56 @@ input OfflineOrderItemInput {
     cantidad: Int!
     expectedUnitPriceBs: BigDecimal!
 }
+
+# ---- Business Supervisor: owner-scoped scheduled monitoring, separate from ejecutarAgenteErp (ADMIN only) ----
+extend type Query {
+    listarMonitoreosNegocio: [MonitoreoNegocio!]!
+    listarEjecucionesMonitoreo(monitoreoId: UUID!, limite: Int = 20): [EjecucionMonitoreo!]!
+}
+
+extend type Mutation {
+    crearMonitoreoNegocio(instruccion: String!): MonitoreoNegocio!
+    pausarMonitoreoNegocio(monitoreoId: UUID!): MonitoreoNegocio!
+    reanudarMonitoreoNegocio(monitoreoId: UUID!): MonitoreoNegocio!
+    cancelarMonitoreoNegocio(monitoreoId: UUID!): MonitoreoNegocio!
+}
+
+enum EstadoMonitoreoNegocio { ACTIVE PAUSED CANCELLED }
+enum SenalMonitoreoNegocio { OVERDUE_DEBT FALLING_INCOME STOCK_SHORTAGE }
+enum EstadoHallazgoMonitoreo { DETECTED NOT_DETECTED UNAVAILABLE }
+enum EstadoEjecucionMonitoreo { EVALUATING COMPLETED SUPERSEDED ABANDONED FAILED }
+enum ResultadoNotificacionMonitoreo {
+    NOT_ATTEMPTED SUPPRESSED_UNCHANGED NO_DETECTION DISABLED NOT_CONFIGURED INVALID_DECISION
+    WEBHOOK_ACCEPTED WEBHOOK_REJECTED UNCONFIRMED
+}
+
+type MonitoreoNegocio {
+    id: UUID!
+    estado: EstadoMonitoreoNegocio!
+    frecuenciaMinutos: Int!
+    senales: [SenalMonitoreoNegocio!]!
+    proximaEjecucion: DateTime
+}
+
+type EjecucionMonitoreo {
+    eventoId: UUID!
+    vencimiento: DateTime!
+    evaluadaEn: DateTime
+    estado: EstadoEjecucionMonitoreo!
+    hallazgos: [HallazgoMonitoreo!]!
+    notificacion: NotificacionMonitoreo!
+}
+
+type HallazgoMonitoreo {
+    senal: SenalMonitoreoNegocio!
+    estado: EstadoHallazgoMonitoreo!
+    mensaje: String!
+    recomendacion: String
+}
+
+"aceptadaPorN8n: n8n aceptó la solicitud del webhook. entregaConfirmada: siempre false; el ERP no consulta la entrega a Telegram."
+type NotificacionMonitoreo {
+    resultado: ResultadoNotificacionMonitoreo!
+    aceptadaPorN8n: Boolean!
+    entregaConfirmada: Boolean!
+}
