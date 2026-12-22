@@ -44,6 +44,25 @@ public class GenerarQrPagoFacilUseCase {
                 .orElseThrow(() -> new BusinessRuleException("No existe cajero activo para el usuario autenticado"));
         var order = orders.bloquearPorCuotaId(quotaId)
                 .orElseThrow(() -> new ResourceNotFoundException("La cuota no existe"));
+        return generarInterno(order, quotaId, ciNit, name, cashier.getId());
+    }
+
+    @Transactional
+    public TransaccionQr ejecutarParaPaciente(UUID quotaId, String ciNit, String name, UUID expectedPatientId) {
+        gateway.exigirDisponible();
+        var order = orders.bloquearPorCuotaId(quotaId)
+                .orElseThrow(() -> new ResourceNotFoundException("La cuota no existe"));
+        if (!order.getPacienteId().equals(expectedPatientId)) {
+            throw new org.springframework.security.access.AccessDeniedException("La cuota no pertenece al paciente autenticado");
+        }
+        var systemCashier = users.listar().stream()
+                .filter(u -> u.isActivo() && (u.getRol().codigo().equals("CAJERO") || u.getRol().codigo().equals("ADMIN")))
+                .findFirst()
+                .orElseThrow(() -> new BusinessRuleException("No existe cajero activo configurado en el sistema"));
+        return generarInterno(order, quotaId, ciNit, name, systemCashier.getId());
+    }
+
+    private TransaccionQr generarInterno(OrdenCobro order, UUID quotaId, String ciNit, String name, UUID cashierId) {
         var quota = order.getCuotas().stream().filter(c -> c.id().equals(quotaId)).findFirst().orElseThrow();
         if (order.getEstado() == EstadoOrdenCobro.ANULADO
                 || (quota.estado() != EstadoCuota.PENDIENTE && quota.estado() != EstadoCuota.VENCIDA)
@@ -60,7 +79,7 @@ public class GenerarQrPagoFacilUseCase {
                 ciNit, name, order.getPacienteId().toString(), "Cuota odontológica"));
         var now = OffsetDateTime.now(clock);
         var transaction = TransaccionQr.generar(quotaId, quota.montoCuota(), qr.reference(), qr.imageBase64(),
-                ciNit, name, cashier.getId(), now, qr.expiration() == null ? now.plusMinutes(expirationMinutes) : qr.expiration());
+                ciNit, name, cashierId, now, qr.expiration() == null ? now.plusMinutes(expirationMinutes) : qr.expiration());
         return transactions.guardar(gateway.esMock() ? transaction : transaction.conCorrelacionEmpresa(companyReference));
     }
 }

@@ -193,6 +193,24 @@ class PatientSelfServiceGraphQLTest {
         }
         assertSelf(a, tokenA, 100);
         assertSelf(b, tokenB, 200);
+
+        // Patient can generate QR only for their own pending installment, never for another patient's installment
+        String pendingOrderA = success("""
+                mutation { crearOrdenCobroManual(input: {pacienteId: "%s", items: [
+                  {servicioId: "%s", cantidad: 1}]}) { cuotas { id } } }
+                """.formatted(a.patient(), SERVICE), admin).path("crearOrdenCobroManual").path("cuotas").get(0).path("id").asText();
+        var ownQr = success("""
+                mutation { generarQrPagoFacil(cuotaId: "%s", ciNitCliente: "%s", razonSocialCliente: "Patient A") {
+                  cuotaId pagofacilTransactionId qrImagenBase64 estado
+                } }
+                """.formatted(pendingOrderA, a.ci()), tokenA).path("generarQrPagoFacil");
+        assertThat(ownQr.path("cuotaId").asText()).isEqualTo(pendingOrderA);
+        assertThat(ownQr.path("qrImagenBase64").asText()).isNotBlank();
+        assertThat(ownQr.path("estado").asText()).isEqualTo("GENERADO");
+        forbidden("""
+                mutation { generarQrPagoFacil(cuotaId: "%s", ciNitCliente: "%s", razonSocialCliente: "Patient B") { id } }
+                """.formatted(pendingOrderA, b.ci()), tokenB);
+
         assertThat(success("{ obtenerPacientePorId(id: \"" + b.patient() + "\") { activo } }", admin)
                 .path("obtenerPacientePorId").path("activo").asBoolean()).isTrue();
     }

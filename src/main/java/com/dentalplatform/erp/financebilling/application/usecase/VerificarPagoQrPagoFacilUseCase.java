@@ -32,14 +32,26 @@ public class VerificarPagoQrPagoFacilUseCase {
 
     @Transactional
     public Recibo ejecutar(String reference) {
+        return verificarInterno(reference, null);
+    }
+
+    @Transactional
+    public Recibo ejecutarParaPaciente(String reference, java.util.UUID expectedPatientId) {
+        return verificarInterno(reference, expectedPatientId);
+    }
+
+    private Recibo verificarInterno(String reference, java.util.UUID expectedPatientId) {
         if (reference == null || reference.isBlank()) {
             throw new BusinessRuleException("Referencia PagoFácil requerida");
         }
         var initial = transactions.buscar(reference)
                 .orElseThrow(() -> new ResourceNotFoundException("La transacción QR no existe"));
         // Global lock order: ORDER then QR
-        orders.bloquearPorCuotaId(initial.cuotaId())
+        var order = orders.bloquearPorCuotaId(initial.cuotaId())
                 .orElseThrow(() -> new ResourceNotFoundException("La cuota no existe"));
+        if (expectedPatientId != null && !order.getPacienteId().equals(expectedPatientId)) {
+            throw new org.springframework.security.access.AccessDeniedException("La transacción QR no pertenece al paciente autenticado");
+        }
         var transaction = transactions.bloquear(reference).orElseThrow();
 
         if ("CONFIRMADO".equals(transaction.estado())) {
